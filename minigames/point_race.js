@@ -5,6 +5,7 @@
 // ★チェックポイントの取得判定はローカルで独立して進行（早い者勝ちではない）
 // ★crown_chase.js の矢印ガイドを応用して次のチェックポイントの方向を指示
 // ★落下時はリタイアにならず、前回通過したチェックポイントに復帰する
+// ★【追加】🚩取得時のみスコアを送信し、リアルタイムで他ユーザーと順位を比較・表示する機能
 // =====================================
 
 window.MinigamePlugins = window.MinigamePlugins || {};
@@ -60,7 +61,7 @@ window.MinigamePlugins['point_race'] = {
             }
         };
 
-        // 2. スコア同期のフック
+        // 2. スコア同期のフック（コア側からの要請時）
         this.originalReplyMyScore = window.MinigameManager.replyMyScore;
         window.MinigameManager.replyMyScore = function() {
             if (this.currentProposal && this.currentProposal.gameId === 'point_race') {
@@ -275,7 +276,7 @@ window.MinigamePlugins['point_race'] = {
         let timeStr = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
         if (window.MinigameUI) window.MinigameUI.updateTimer(timeStr);
 
-        // ★追加: 落下をコアのリタイア判定（-30）より手前で検知
+        // 落下をコアのリタイア判定（-30）より手前で検知
         if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
             if (player.position.y < -25) {
                 this.handleFallPenalty();
@@ -288,7 +289,7 @@ window.MinigamePlugins['point_race'] = {
             if (typeof player !== 'undefined' && player) {
                 if (window.moveVector) window.moveVector.set(0, 0);  
                 
-                // ★前回通過したチェックポイントがあれば座標を固定し、なければ初期スポーン地点に固定する
+                // 前回通過したチェックポイントがあれば座標を固定し、なければ初期スポーン地点に固定する
                 if (this.currentCheckpointIndex > 0 && this.checkpointSequence[this.currentCheckpointIndex - 1]) {
                     let lastCp = this.checkpointSequence[this.currentCheckpointIndex - 1];
                     player.position.x = lastCp.x;
@@ -345,7 +346,7 @@ window.MinigamePlugins['point_race'] = {
                     this.myScore = this.currentCheckpointIndex;
                     
                     this.updateScoreUI();
-                    this.syncMyScoreToManager();
+                    this.syncMyScoreToManager(); // ★フラグ取得時のみ送信
                     this.updateCheckpointVisual();
                     
                     if (typeof window.addLog === 'function') {
@@ -368,14 +369,41 @@ window.MinigamePlugins['point_race'] = {
     },
 
     // ==========================================
-    // 4. UI・スコア・リザルト管理
+    // 4. 通信ネットワークとスコア受信
     // ==========================================
+    handleNetwork: function(data) {
+        if (data.action === 'sync_score') {
+            // 受信したデータでメンバーリストと内部スコアを更新
+            if (window.MinigameManager && window.MinigameManager.resultData) {
+                const targetData = window.MinigameManager.resultData.find(d => String(d.id) === String(data.userId));
+                if (targetData && !targetData.isRetired) {
+                    targetData.scoreValue = data.score;
+                    targetData.scoreText = data.text;
+                    if (data.status) targetData.statusText = data.status;
+                    
+                    targetData.currentScoreValue = data.score;
+                    targetData.currentScoreText = data.text;
+                    if (data.status) targetData.currentStatusText = data.status;
+                }
+            }
+            // メンバーリストUIの直接更新
+            const statusEl = document.getElementById('member-score-' + data.userId);
+            if (statusEl) {
+                statusEl.innerText = data.text;
+                statusEl.style.color = '#00ffcc';
+            }
+            
+            // スコアが更新されたので順位を再計算
+            this.updateRankUI();
+        }
+    },
+
     syncMyScoreToManager: function(statusText = "") {
         const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
         let cText = `${this.myScore} pt`;
         
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const myData = window.MinigameManager.resultData.find(d => d.id === myId);
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === myId);
             if (myData && !myData.isRetired) {
                 myData.scoreValue = this.myScore;
                 myData.scoreText = cText;
@@ -388,6 +416,13 @@ window.MinigamePlugins['point_race'] = {
         }
         
         if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            // ★他プレイヤーにスコアを知らせ、順位計算を促す専用パケット
+            window.MultiplayerManager.sendData({
+                type: 'mg_plugin_sync',
+                data: { action: 'sync_score', userId: myId, score: this.myScore, text: cText, status: statusText }
+            });
+            
+            // コア側のデータ保持用（リザルトのため）
             window.MultiplayerManager.sendData({
                 type: 'mg_update_score',
                 userId: myId,
@@ -396,13 +431,6 @@ window.MinigamePlugins['point_race'] = {
                 statusText: statusText,
                 isRetired: false
             });
-            window.MultiplayerManager.sendData({
-                type: 'mg_reply_score',
-                userId: myId,
-                currentScoreText: cText,
-                currentScoreValue: this.myScore,
-                currentStatusText: statusText || "プレイ中"
-            });
         }
         
         const statusEl = document.getElementById('member-score-' + myId);
@@ -410,6 +438,97 @@ window.MinigamePlugins['point_race'] = {
             statusEl.innerText = cText;
             statusEl.style.color = '#00ffcc';
         }
+        
+        // 自分のスコアが更新されたので順位を再計算
+        this.updateRankUI();
+    },
+
+    // ==========================================
+    // 5. UI・ペナルティ・リザルト管理
+    // ==========================================
+    updateRankUI: function() {
+        if (!window.MinigameManager || !window.MinigameManager.resultData) return;
+        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        
+        // 全プレイヤーのスコアを収集
+        let scores = [];
+        window.MinigameManager.resultData.forEach(d => {
+            if (!d.isRetired) {
+                scores.push({ id: String(d.id), score: d.scoreValue || 0 });
+            }
+        });
+
+        // 降順（スコアが高い順）にソート
+        scores.sort((a, b) => b.score - a.score);
+
+        // 同一スコアを考慮して自分の順位を決定
+        let myRank = 0;
+        let currentRank = 1;
+        for (let i = 0; i < scores.length; i++) {
+            if (i > 0 && scores[i].score < scores[i-1].score) {
+                currentRank = i + 1;
+            }
+            if (scores[i].id === myId) {
+                myRank = currentRank;
+                break;
+            }
+        }
+
+        const rankEl = document.getElementById('point-race-rank');
+        if (rankEl) {
+            if (myRank === 0) {
+                rankEl.innerText = '-位';
+                rankEl.style.color = 'white';
+                rankEl.style.borderColor = '#555';
+            } else if (myRank === 1) {
+                rankEl.innerText = '1位';
+                rankEl.style.color = '#FFD700'; // 金色
+                rankEl.style.borderColor = '#FFD700';
+            } else if (myRank === 2) {
+                rankEl.innerText = '2位';
+                rankEl.style.color = '#C0C0C0'; // 銀色
+                rankEl.style.borderColor = '#C0C0C0';
+            } else if (myRank === 3) {
+                rankEl.innerText = '3位';
+                rankEl.style.color = '#cd7f32'; // 銅色
+                rankEl.style.borderColor = '#cd7f32';
+            } else {
+                rankEl.innerText = myRank + '位';
+                rankEl.style.color = 'white';  // その他は白
+                rankEl.style.borderColor = '#555';
+            }
+        }
+    },
+
+    createUI: function() {
+        this.scoreUI = document.createElement('div');
+        this.scoreUI.id = 'point-race-ui';
+        
+        const screenHeight = window.innerHeight;
+        const topExclusionHeight = screenHeight >= 812 ? 98 : 74; 
+        
+        let colorHex = '#00ffcc';
+        
+        // 縦に並べるための親コンテナ設定
+        this.scoreUI.style.cssText = `position: absolute; left: 10px; top: ${topExclusionHeight + 15}px; z-index: 100; pointer-events: none; display: flex; flex-direction: column; gap: 5px;`;
+        
+        this.scoreUI.innerHTML = `
+            <div id="point-race-rank" style="font-size:20px; font-weight:bold; color:white; text-shadow: 0 2px 4px rgba(0,0,0,0.8); background: rgba(0,0,0,0.6); border: 2px solid #555; border-radius: 8px; padding: 2px 12px; display: inline-block; width: fit-content;">-位</div>
+            <div style="background: rgba(0,0,0,0.6); border: 2px solid ${colorHex}; border-radius: 12px; padding: 5px 15px; color: white; font-size: 20px; font-weight: bold; font-family: monospace; box-shadow: 0 4px 10px rgba(0,0,0,0.5); display: flex; align-items: center; gap: 8px;">
+                <span style="font-size:24px; filter: drop-shadow(0 0 5px ${colorHex}); text-shadow: 0 0 10px ${colorHex};">🚩</span> <span id="point-race-score-count">0 pt</span>
+            </div>
+        `;
+        
+        const uiLayer = document.getElementById('ui-layer');
+        if (uiLayer) uiLayer.appendChild(this.scoreUI);
+        
+        // UI生成時に初期順位を計算
+        this.updateRankUI();
+    },
+
+    updateScoreUI: function() {
+        const countEl = document.getElementById('point-race-score-count');
+        if (countEl) countEl.innerText = `${this.myScore} pt`;
     },
 
     handleFallPenalty: function() {
@@ -422,7 +541,7 @@ window.MinigamePlugins['point_race'] = {
         }
 
         if (typeof player !== 'undefined' && player) {
-            // ★前回通過したチェックポイントがある場合はそこへ復帰、なければ初期位置
+            // 前回通過したチェックポイントがある場合はそこへ復帰、なければ初期位置
             if (this.currentCheckpointIndex > 0 && this.checkpointSequence[this.currentCheckpointIndex - 1]) {
                 let lastCp = this.checkpointSequence[this.currentCheckpointIndex - 1];
                 player.position.set(lastCp.x, lastCp.y + 5.0, lastCp.z);
@@ -453,7 +572,7 @@ window.MinigamePlugins['point_race'] = {
 
     onRetire: function(userId) {
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const data = window.MinigameManager.resultData.find(d => d.id === userId);
+            const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
                 data.isRetired = true;
                 data.scoreValue = -1; 
@@ -461,6 +580,8 @@ window.MinigamePlugins['point_race'] = {
                 data.statusText = "リタイア";
             }
         }
+        // 他ユーザーがリタイアした時も順位が変わる可能性があるので再計算
+        this.updateRankUI();
     },
 
     end: function() {
@@ -501,28 +622,6 @@ window.MinigamePlugins['point_race'] = {
 
         this.validFloors = [];
         this.checkpointSequence = [];
-    },
-
-    createUI: function() {
-        this.scoreUI = document.createElement('div');
-        this.scoreUI.id = 'point-race-ui';
-        
-        const screenHeight = window.innerHeight;
-        const topExclusionHeight = screenHeight >= 812 ? 98 : 74; 
-        
-        let colorHex = '#00ffcc';
-        
-        this.scoreUI.style.cssText = `position: absolute; left: 10px; top: ${topExclusionHeight + 15}px; background: rgba(0,0,0,0.6); border: 2px solid ${colorHex}; border-radius: 12px; padding: 5px 15px; color: white; font-size: 20px; font-weight: bold; font-family: monospace; z-index: 100; box-shadow: 0 4px 10px rgba(0,0,0,0.5); pointer-events: none; display: flex; align-items: center; gap: 8px;`;
-        
-        this.scoreUI.innerHTML = `<span style="font-size:24px; filter: drop-shadow(0 0 5px ${colorHex}); text-shadow: 0 0 10px ${colorHex};">🚩</span> <span id="point-race-score-count">0 pt</span>`;
-        
-        const uiLayer = document.getElementById('ui-layer');
-        if (uiLayer) uiLayer.appendChild(this.scoreUI);
-    },
-
-    updateScoreUI: function() {
-        const countEl = document.getElementById('point-race-score-count');
-        if (countEl) countEl.innerText = `${this.myScore} pt`;
     },
 
     // コア連携用インターフェース
