@@ -5,7 +5,8 @@
 // ★チェックポイントの取得判定はローカルで独立して進行（早い者勝ちではない）
 // ★crown_chase.js の矢印ガイドを応用して次のチェックポイントの方向を指示
 // ★落下時はリタイアにならず、前回通過したチェックポイントに復帰する
-// ★【追加】🚩取得時のみスコアを送信し、リアルタイムで他ユーザーと順位を比較・表示する機能
+// ★🚩取得時のみスコアを送信し、リアルタイムで他ユーザーと順位を比較・表示する機能
+// ★アイテムの出現条件と完全に同じ判定を導入し、複数階層（242などの下段）にも対応
 // =====================================
 
 window.MinigamePlugins = window.MinigamePlugins || {};
@@ -122,29 +123,45 @@ window.MinigamePlugins['point_race'] = {
     collectValidFloors: function() {
         if (!window.MapGenerator) return;
         const { parsedMap, mapW, mapD } = window.MapGenerator.parseMap();
+        const rawMap = window.MapGenerator.rawMapData;
         const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
 
-        for (let x = 0; x < mapW; x++) {
-            for (let z = 0; z < mapD; z++) {
-                let layers = parsedMap[x][z];
-                if (!layers || layers.length === 0) continue;
+        // アイテム出現と同様に最外周を省く
+        for (let x = 1; x < mapW - 1; x++) {
+            for (let z = 1; z < mapD - 1; z++) {
+                let str = rawMap[x][z] || "0";
+                let currentY = 0;
+                let isSolid = true;
                 
-                let topLayer = layers[layers.length - 1];
-                if (topLayer.val === 6) continue; // 外壁除外
-
-                let yT = topLayer.top;
-                if (topLayer.isOdd) {
-                    let corners = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, yT);
-                    yT = corners.center;
-                }
-
-                let px = (x - mapW / 2 + 0.5) * bs;
-                let pz = (z - mapD / 2 + 0.5) * bs;
-                let py = yT * bs;
-                
-                // アイテム出現ルールに準じ、高すぎる場所を省く
-                if (yT <= 10.0) {
-                    this.validFloors.push({ x: px, y: py, z: pz });
+                // 下から上へ解析
+                for (let i = str.length - 1; i >= 0; i--) {
+                    let val = parseInt(str[i], 10);
+                    let height = val * 0.5;
+                    
+                    if (isSolid && val > 0) {
+                        let py = currentY + height;
+                        let isOdd = (val % 2 !== 0);
+                        let spaceVal = (i - 1 >= 0) ? parseInt(str[i - 1], 10) : -1;
+                        
+                        // ブロックの上空が空いているかどうかの判定
+                        if (spaceVal > 0 || spaceVal === -1) {
+                            if (val !== 6) { // 外壁除外
+                                if (isOdd) {
+                                    let corners = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, py);
+                                    py = corners.center;
+                                }
+                                
+                                // 高さを論理座標の 10.0 以下に制限
+                                if (py <= 10.0) {
+                                    let px = (x - mapW / 2 + 0.5) * bs;
+                                    let pz = (z - mapD / 2 + 0.5) * bs;
+                                    this.validFloors.push({ x: px, y: py * bs, z: pz });
+                                }
+                            }
+                        }
+                    }
+                    currentY += height;
+                    isSolid = !isSolid;
                 }
             }
         }
@@ -346,7 +363,7 @@ window.MinigamePlugins['point_race'] = {
                     this.myScore = this.currentCheckpointIndex;
                     
                     this.updateScoreUI();
-                    this.syncMyScoreToManager(); // ★フラグ取得時のみ送信
+                    this.syncMyScoreToManager(); // フラグ取得時のみ送信
                     this.updateCheckpointVisual();
                     
                     if (typeof window.addLog === 'function') {
@@ -416,7 +433,7 @@ window.MinigamePlugins['point_race'] = {
         }
         
         if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
-            // ★他プレイヤーにスコアを知らせ、順位計算を促す専用パケット
+            // 他プレイヤーにスコアを知らせ、順位計算を促す専用パケット
             window.MultiplayerManager.sendData({
                 type: 'mg_plugin_sync',
                 data: { action: 'sync_score', userId: myId, score: this.myScore, text: cText, status: statusText }
