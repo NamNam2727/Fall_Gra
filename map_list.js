@@ -34,7 +34,8 @@ window.MapList = [
         title: "お城",
         script: "maps/map_castle.js",
         description: "広い外堀と城壁に囲まれたお城です。橋を渡って正面入り口から入ると、左右の坂道で2階の王室や地下へ、トンネルの先から城壁の屋上通路へ上がれます。裏側の外堀には地下への秘密の入り口も。かくれんぼや大人数のミニゲームに。",
-        spawnGrid: { col: 24, row: 46 } // 東の陸地、橋の外側
+        spawnGrid: { col: 26, row: 50 }, // 東の陸地、橋の外側
+        spawnAngle: Math.PI / 2 // カメラ角度。西の正面入り口を向いて開始
     },
     {
         id: "athletic",

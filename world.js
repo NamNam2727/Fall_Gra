@@ -800,6 +800,19 @@ window.MapManager = {
         if (typeof player === 'undefined' || !player) return;
         const spawnPos = this.getSpawnPosition(this.currentMapId);
         player.position.copy(spawnPos);
+        // マップごとに開始時の向き（カメラ角度）が指定されていれば合わせる。
+        // カメラは player + (sin,cos)*距離 に置かれて player を向くので、
+        // 視線方向は -(sin,cos)。お城は PI/2 で西の正面入り口を向く。
+        const mapData = window.MapList
+            ? window.MapList.find(m => m.id === this.currentMapId) : null;
+        if (mapData && typeof mapData.spawnAngle === 'number' &&
+            window.mainContext) {
+            window.mainContext.cameraAngle = mapData.spawnAngle;
+            window.mainContext.currentFacingAngle = mapData.spawnAngle - Math.PI;
+            if (typeof window.updateCamera === 'function') {
+                window.updateCamera(true, 0.016, window.mainContext);
+            }
+        }
         if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
         if (typeof window.setIsJumping === 'function') window.setIsJumping(true);
         
