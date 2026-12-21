@@ -433,6 +433,14 @@ Object.assign(window.MinigameManager, {
     },
 
     receiveProposal: function(proposal) {
+        // 同じ申請の再送で投票記録を上書きしない（自分の投票が消えて
+        // 「申請者のみ」と誤判定されキャンセルされるのを防ぐ）
+        if (this.state === 'PROPOSING' && this.currentProposal && proposal &&
+            String(this.currentProposal.proposerId) === String(proposal.proposerId) &&
+            this.currentProposal.timestamp === proposal.timestamp &&
+            String(this.currentProposal.gameId) === String(proposal.gameId)) {
+            return;
+        }
         if (this.state !== 'IDLE') {
             if (this.state === 'PROPOSING' && this.currentProposal && proposal.timestamp < this.currentProposal.timestamp) {
                 if (typeof this.cancelProposal === 'function') this.cancelProposal("より早く申請された別のゲームが優先されました。");
@@ -641,6 +649,9 @@ Object.assign(window.MinigameManager, {
         let joinCount = 0;
         let isProposerJoined = false;
         const votes = this.currentProposal.votes || {};
+        // 自分の投票が記録から欠けていても myVote を正として数える
+        const myIdForCount = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        if (this.myVote === true && votes[myIdForCount] === undefined) votes[myIdForCount] = true;
         
         for (let uid in votes) {
             if (votes[uid] === true) {
