@@ -347,7 +347,9 @@ async function runMinigameSuite() {
       a.checkpointSequence.length === b.checkpointSequence.length
   };
 
-  for (const game of W(A).MinigameList) {
+  const only = new URLSearchParams(location.search).get('only');
+  const games = only ? W(A).MinigameList.filter(g => only.split(',').includes(g.id)) : W(A).MinigameList;
+  for (const game of games) {
     const id = game.id;
     log('--- ' + game.title + ' (' + id + ') ---', 'info');
     const errBefore = clientErrors.length;
@@ -365,8 +367,24 @@ async function runMinigameSuite() {
       W(A).MinigameManager.state === 'PLAYING' && W(B).MinigameManager.state === 'PLAYING' &&
       pluginOf(A, id) && pluginOf(A, id).isPlaying && pluginOf(B, id) && pluginOf(B, id).isPlaying, 45000);
     check(id + ': 参加者2人がプレイ開始', started);
-    if (!started) continue;
+    if (!started) {
+      [A, B, C].forEach((f, i) => log('診断 ' + id + ' client' + i + ': state=' + W(f).MinigameManager.state +
+        ' myVote=' + W(f).MinigameManager.myVote + ' spectator=' + !!W(f).isSpectatorMode +
+        ' pluginPlaying=' + !!(pluginOf(f, id) && pluginOf(f, id).isPlaying), 'info'));
+      [A, B, C].forEach(f => { const mgr = W(f).MinigameManager;
+        if (mgr.state === 'PLAYING' || mgr.state === 'COUNTDOWN') { try { mgr.endGame(); } catch (e) {} }
+        if (mgr.state !== 'IDLE') mgr.state = 'IDLE';
+        if (W(f).isSpectatorMode && mgr.exitSpectatorMode) { try { mgr.exitSpectatorMode(); } catch (e) {} }
+      });
+      await sleep(800);
+      continue;
+    }
     await sleep(2500); // 生成・同期が落ち着くまで
+    if (!(await waitFor(id + ' C観戦化', () => W(C).isSpectatorMode === true, 5000))) failCount--;
+    if (W(C).isSpectatorMode !== true) {
+      log('診断 ' + id + ' C: state=' + W(C).MinigameManager.state + ' myVote=' + W(C).MinigameManager.myVote +
+        ' spectator=' + !!W(C).isSpectatorMode + ' pluginPlaying=' + !!(pluginOf(C, id) && pluginOf(C, id).isPlaying), 'info');
+    }
     check(id + ': 未投票者Cは観戦', W(C).isSpectatorMode === true);
     let specOk = false;
     try { specOk = !!specific[id](pluginOf(A, id), pluginOf(B, id)); } catch (e) { log(id + ' 固有チェック例外: ' + e.message, 'fail'); }
