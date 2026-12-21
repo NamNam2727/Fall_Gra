@@ -330,14 +330,17 @@ window.MinigamePlugins['paint_battle'] = {
         const white = new THREE.Color(0xffffff);
 
         const addFace = (v0, v1, v2, col, uv0, uv1, uv2) => {
-            vertices.push(v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2]);
             const vec1 = [v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]];
             const vec2 = [v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]];
             const nx = vec1[1]*vec2[2] - vec1[2]*vec2[1];
             const ny = vec1[2]*vec2[0] - vec1[0]*vec2[2];
             const nz = vec1[0]*vec2[1] - vec1[1]*vec2[0];
             const len = Math.sqrt(nx*nx + ny*ny + nz*nz);
-            const n = len > 0 ? [nx/len, ny/len, nz/len] : [0, 1, 0];
+            // 退化した面は頂点ごと捨てる（地面直置き坂道の低い側の側面など。
+            // 頂点だけ残すと属性数がずれてメッシュ全体が描画されなくなる）
+            if (len === 0) return;
+            vertices.push(v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2]);
+            const n = [nx/len, ny/len, nz/len];
             normals.push(n[0], n[1], n[2], n[0], n[1], n[2], n[0], n[1], n[2]);
             colors.push(col.r, col.g, col.b, col.r, col.g, col.b, col.r, col.g, col.b);
             const a = uv0 || [whiteU, whiteV], b = uv1 || [whiteU, whiteV], c = uv2 || [whiteU, whiteV];
@@ -405,6 +408,8 @@ window.MinigamePlugins['paint_battle'] = {
                     if (l.isOdd) {
                         // 坂道は通常地形と同じ「中心点への4三角形」で作る。
                         // 1枚クアッドだと対角線で2方向の角が削れて登れなくなる。
+                        // 斜め坂道（8方向）でも角高さは getCornerHeights が返し、
+                        // 4三角形は同一平面になるためUV（64マス）も歪まない。
                         const v_center = [baseX, c_center, baseZ];
                         const uv_mXmZ = [u0, vTop], uv_pXmZ = [u1, vTop];
                         const uv_pXpZ = [u1, vBottom], uv_mXpZ = [u0, vBottom];
@@ -640,8 +645,8 @@ window.MinigamePlugins['paint_battle'] = {
             let by = bomb.mesh.position.y;
             let bz = bomb.mesh.position.z;
             
-            let mapW = window.MapGenerator.rawMapData.length;
-            let mapD = window.MapGenerator.rawMapData[0].length;
+            // ボクセル形式では rawMapData はオブジェクト。寸法は mapSize() で取る
+            const { mapW, mapD } = window.MapGenerator.mapSize();
             
             let gx = Math.floor(bx / bs + mapW / 2);
             let gz = Math.floor(bz / bs + mapD / 2);
@@ -794,8 +799,7 @@ window.MinigamePlugins['paint_battle'] = {
         let rSq = pRadius * pRadius;
         
         let bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
-        let mapW = window.MapGenerator.rawMapData.length;
-        let mapD = window.MapGenerator.rawMapData[0].length;
+        const { mapW, mapD } = window.MapGenerator.mapSize();
         
         let gx = Math.floor(px / bs + mapW / 2);
         let gz = Math.floor(pz / bs + mapD / 2);

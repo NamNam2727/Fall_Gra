@@ -4,47 +4,105 @@
 // =====================================
 // ==========================================
 // mapGenerator.js
-// 地形データの解析とBufferGeometryメッシュの生成
-// ★幅広の坂道の両端が欠けるバグを完全に修正（主斜面判定の導入）
-// ★Zファイティング（縞々模様）の原因だった DoubleSide を削除し綺麗な描画に復元
+// 3Dボクセル地形: データ解析とメッシュ生成
+//
+// マップ形式:
+//   window.MapData_<id> = {
+//     size: [W, H, D],
+//     blocks: [[x, y, z, "full"], [x, y, z, "slope", "east"], ...]
+//   }
+//   x,z はマス単位（1マス = blockSize）、y は半ブロック単位。
+//   坂道の向きは登り方向で8方向:
+//     east/west/south/north/northeast/northwest/southeast/southwest
+//   坂道セルは半ブロックの高さ区間で、登り側が1単位高くなる斜面。
 // ==========================================
 
 window.MapGenerator = {
-    rawMapData: [],
+    rawMapData: null,
+    _index: null,
+    _indexSource: null,
+    _version: 0,
 
-    parseMap: function() {
-        // マップ未設定のまま呼ばれても例外で呼び出し側のループを止めない
-        if (!Array.isArray(this.rawMapData) || this.rawMapData.length === 0 ||
-            !Array.isArray(this.rawMapData[0]) || this.rawMapData[0].length === 0) {
-            return { parsedMap: [], mapW: 0, mapD: 0 };
+    SLOPE_DIRS: {
+        east: [1, 0], west: [-1, 0], south: [0, 1], north: [0, -1],
+        northeast: [1, -1], northwest: [-1, -1],
+        southeast: [1, 1], southwest: [-1, 1]
+    },
+
+    mapSize: function(data) {
+        const d = data || this.rawMapData;
+        if (!d || !Array.isArray(d.size)) return { mapW: 0, mapH: 0, mapD: 0 };
+        return { mapW: d.size[0] || 0, mapH: d.size[1] || 0, mapD: d.size[2] || 0 };
+    },
+
+    // ブロックを "x,y,z" -> [type, dir] の索引にする（データ差し替え時のみ再構築）
+    _buildIndex: function() {
+        if (this._indexSource === this.rawMapData && this._indexVersion === this._version) {
+            return this._index;
         }
-        const mapW = this.rawMapData.length;
-        const mapD = this.rawMapData[0].length;
-        const parsedMap = [];
+        const index = new Map();
+        const data = this.rawMapData;
+        if (data && Array.isArray(data.blocks)) {
+            for (const b of data.blocks) {
+                if (!Array.isArray(b) || b.length < 4) continue;
+                index.set(b[0] + ',' + b[1] + ',' + b[2], [b[3], b[4] || null]);
+            }
+        }
+        this._index = index;
+        this._indexSource = this.rawMapData;
+        this._indexVersion = this._version;
+        return index;
+    },
 
+    getBlock: function(x, y, z) {
+        const cell = this._buildIndex().get(x + ',' + y + ',' + z);
+        return cell ? [x, y, z, cell[0], cell[1]] : null;
+    },
+
+    setBlock: function(x, y, z, type, dir) {
+        const data = this.rawMapData;
+        if (!data || !Array.isArray(data.blocks) || !Array.isArray(data.size)) return false;
+        if (x < 0 || z < 0 || y < 0 || x >= data.size[0] || z >= data.size[2]) return false;
+        if (y >= data.size[1]) data.size[1] = y + 1;
+        const i = data.blocks.findIndex(b => b[0] === x && b[1] === y && b[2] === z);
+        if (!type) {
+            if (i >= 0) data.blocks.splice(i, 1);
+        } else if (i >= 0) {
+            data.blocks[i] = dir ? [x, y, z, type, dir] : [x, y, z, type];
+        } else {
+            data.blocks.push(dir ? [x, y, z, type, dir] : [x, y, z, type]);
+        }
+        this._version++;
+        return true;
+    },
+
+    // 互換API: 列ごとのレイヤー（bottom/topはブロック単位、isOdd=上面が坂道）
+    parseMap: function() {
+        const { mapW, mapH, mapD } = this.mapSize();
+        if (!mapW || !mapD) return { parsedMap: [], mapW: 0, mapD: 0 };
+        const index = this._buildIndex();
+        const parsedMap = [];
         for (let x = 0; x < mapW; x++) {
             parsedMap[x] = [];
             for (let z = 0; z < mapD; z++) {
-                let str = String((this.rawMapData[x] && this.rawMapData[x][z]) || "0");
-                let layers = [];
-                let currentY = 0;
-                let isSolid = true; 
-                
-                for (let i = str.length - 1; i >= 0; i--) {
-                    let val = parseInt(str[i], 10);
-                    if (isNaN(val)) val = 0;
-                    let height = val * 0.5; 
-                    
-                    if (isSolid && val > 0) {
-                        layers.push({
-                            bottom: currentY,
-                            top: currentY + height,
-                            val: val,
-                            isOdd: val % 2 !== 0
-                        });
+                const layers = [];
+                let y = 0;
+                while (y < mapH) {
+                    if (!index.has(x + ',' + y + ',' + z)) { y++; continue; }
+                    const bottom = y;
+                    let topCell = index.get(x + ',' + y + ',' + z);
+                    while (y + 1 < mapH && index.has(x + ',' + (y + 1) + ',' + z)) {
+                        y++;
+                        topCell = index.get(x + ',' + y + ',' + z);
                     }
-                    currentY += height;
-                    isSolid = !isSolid;
+                    layers.push({
+                        bottom: bottom * 0.5,
+                        top: (y + 1) * 0.5,
+                        val: y + 1 - bottom,
+                        isOdd: topCell[0] === 'slope',
+                        slopeDir: topCell[0] === 'slope' ? (topCell[1] || 'east') : null
+                    });
+                    y++;
                 }
                 parsedMap[x][z] = layers;
             }
@@ -52,186 +110,113 @@ window.MapGenerator = {
         return { parsedMap, mapW, mapD };
     },
 
+    // 坂道セルの角の高さ（ブロック単位）。cx,czは±1。
+    _slopeCornerY: function(dir, baseY, cx, cz) {
+        const d = this.SLOPE_DIRS[dir] || [1, 0];
+        const denom = Math.abs(d[0]) + Math.abs(d[1]);
+        return baseY + 0.25 + 0.25 * (d[0] * cx + d[1] * cz) / denom;
+    },
+
+    // 互換API: 上面の四隅の高さ。坂道なら向きから正確に、平らなら上面そのまま。
     getCornerHeights: function(parsedMap, mapW, mapD, cx, cz, myTop) {
-        const getHeight = (nx, nz) => {
-            if (nx < 0 || nx >= mapW || nz < 0 || nz >= mapD) return myTop;
-            let layers = parsedMap[nx][nz];
-            let closestTop = myTop;
-            let minDiff = Infinity;
-            for(let l of layers) {
-                let diff = Math.abs(l.top - myTop);
-                // 段差が1.0以内のものを繋ぎ先として探す
-                if (diff < minDiff && diff <= 1.0) {
-                    minDiff = diff;
-                    closestTop = l.top;
-                }
-            }
-            return closestTop;
-        };
-
-        let h_pX = getHeight(cx + 1, cz);
-        let h_mX = getHeight(cx - 1, cz);
-        let h_pZ = getHeight(cx, cz + 1);
-        let h_mZ = getHeight(cx, cz - 1);
-        
-        let h_pXpZ = getHeight(cx + 1, cz + 1);
-        let h_mXpZ = getHeight(cx - 1, cz + 1);
-        let h_pXmZ = getHeight(cx + 1, cz - 1);
-        let h_mXmZ = getHeight(cx - 1, cz - 1);
-
-        // 高低差が 0.5（1段）の場合のみ引っ張られる
-        // 1.0以上（崖）の場合は 0 にして干渉を絶つ
-        const getPull = (h) => {
-            let diff = h - myTop;
-            if (diff >= 0.25 && diff <= 0.75) return 0.5;
-            if (diff <= -0.25 && diff >= -0.75) return -0.5;
-            return 0;
-        };
-
-        let pull_pX = getPull(h_pX);
-        let pull_mX = getPull(h_mX);
-        let pull_pZ = getPull(h_pZ);
-        let pull_mZ = getPull(h_mZ);
-
-        // まっすぐなスロープ（貫通している）の判定
-        let isThroughX = (pull_pX > 0 && pull_mX < 0) || (pull_pX < 0 && pull_mX > 0);
-        let isThroughZ = (pull_pZ > 0 && pull_mZ < 0) || (pull_pZ < 0 && pull_mZ > 0);
-
-        // ★主斜面判定: 貫通スロープが一方にだけ存在する場合は、もう一方の崖干渉を無効化する
-        if (isThroughX && !isThroughZ) {
-            pull_pZ = 0;
-            pull_mZ = 0;
-        } else if (isThroughZ && !isThroughX) {
-            pull_pX = 0;
-            pull_mX = 0;
-        } else if (!isThroughX && !isThroughZ) {
-            // どちらも貫通していない（階段の登り始め、または角）場合
-            // X方向に道幅（同じ高さ）があり、Z方向にはない場合はZ方向の坂道とみなす
-            let isFlatX = (h_pX === myTop || h_mX === myTop);
-            let isFlatZ = (h_pZ === myTop || h_mZ === myTop);
-            
-            if (isFlatX && !isFlatZ) {
-                pull_pX = 0;
-                pull_mX = 0;
-            } else if (isFlatZ && !isFlatX) {
-                pull_pZ = 0;
-                pull_mZ = 0;
-            }
+        let slopeDir = null;
+        const layers = (parsedMap[cx] && parsedMap[cx][cz]) || [];
+        for (const l of layers) {
+            if (Math.abs(l.top - myTop) < 0.01 && l.isOdd) slopeDir = l.slopeDir || 'east';
         }
-
-        const clamp = (val, min, max) => Math.max(min, Math.min(max, val));
-
-        let c_pXpZ = myTop + clamp(pull_pX + pull_pZ, -0.5, 0.5);
-        let c_mXpZ = myTop + clamp(pull_mX + pull_pZ, -0.5, 0.5);
-        let c_pXmZ = myTop + clamp(pull_pX + pull_mZ, -0.5, 0.5);
-        let c_mXmZ = myTop + clamp(pull_mX + pull_mZ, -0.5, 0.5);
-
-        // まだ傾斜がついていない角のみ、斜め方向のマスを参照して角を落とす/上げる
-        if (getPull(h_pXpZ) > 0 && c_pXpZ === myTop) c_pXpZ = myTop + 0.5;
-        if (getPull(h_pXpZ) < 0 && c_pXpZ === myTop) c_pXpZ = myTop - 0.5;
-        if (getPull(h_mXpZ) > 0 && c_mXpZ === myTop) c_mXpZ = myTop + 0.5;
-        if (getPull(h_mXpZ) < 0 && c_mXpZ === myTop) c_mXpZ = myTop - 0.5;
-        if (getPull(h_pXmZ) > 0 && c_pXmZ === myTop) c_pXmZ = myTop + 0.5;
-        if (getPull(h_pXmZ) < 0 && c_pXmZ === myTop) c_pXmZ = myTop - 0.5;
-        if (getPull(h_mXmZ) > 0 && c_mXmZ === myTop) c_mXmZ = myTop + 0.5;
-        if (getPull(h_mXmZ) < 0 && c_mXmZ === myTop) c_mXmZ = myTop - 0.5;
-
-        return { pXpZ: c_pXpZ, mXpZ: c_mXpZ, pXmZ: c_pXmZ, mXmZ: c_mXmZ, center: myTop };
+        if (!slopeDir) {
+            return { pXpZ: myTop, mXpZ: myTop, pXmZ: myTop, mXmZ: myTop, center: myTop };
+        }
+        const baseY = myTop - 0.5;
+        return {
+            pXpZ: this._slopeCornerY(slopeDir, baseY, 1, 1),
+            mXpZ: this._slopeCornerY(slopeDir, baseY, -1, 1),
+            pXmZ: this._slopeCornerY(slopeDir, baseY, 1, -1),
+            mXmZ: this._slopeCornerY(slopeDir, baseY, -1, -1),
+            center: baseY + 0.25
+        };
     },
 
     createMesh: function() {
-        const { parsedMap, mapW, mapD } = this.parseMap();
-        
-        const vertices = [];
-        const normals = [];
-        const colors = [];
-
-        const colorOdd = new THREE.Color(0x81C784); 
+        const { mapW, mapH, mapD } = this.mapSize();
+        const index = this._buildIndex();
+        const vertices = [], normals = [], colors = [];
+        const colorSlope = new THREE.Color(0x81C784);
         const colorEven1 = new THREE.Color(0x4CAF50);
         const colorEven2 = new THREE.Color(0x388E3C);
 
         const addFace = (v0, v1, v2, color) => {
-            const vec1 = [v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]];
-            const vec2 = [v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]];
-            const nx = vec1[1]*vec2[2] - vec1[2]*vec2[1];
-            const ny = vec1[2]*vec2[0] - vec1[0]*vec2[2];
-            const nz = vec1[0]*vec2[1] - vec1[1]*vec2[0];
-            const len = Math.sqrt(nx*nx + ny*ny + nz*nz);
-            // 退化した面は頂点ごと捨てる（頂点だけ残すと属性数がずれて
-            // メッシュ全体が描画されなくなる。立体駐車場で実際に発生した）
+            const ax = v1[0] - v0[0], ay = v1[1] - v0[1], az = v1[2] - v0[2];
+            const bx = v2[0] - v0[0], by = v2[1] - v0[1], bz = v2[2] - v0[2];
+            const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+            const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
             if (len === 0) return;
             vertices.push(...v0, ...v1, ...v2);
-            const n = [nx/len, ny/len, nz/len];
+            const n = [nx / len, ny / len, nz / len];
             normals.push(...n, ...n, ...n);
             colors.push(color.r, color.g, color.b, color.r, color.g, color.b, color.r, color.g, color.b);
         };
-
-        const addQuad = (v0, v1, v2, v3, color) => {
-            addFace(v0, v1, v2, color);
-            addFace(v0, v2, v3, color);
+        const addQuad = (v0, v1, v2, v3, color) => { addFace(v0, v1, v2, color); addFace(v0, v2, v3, color); };
+        const addPoly = (pts, color) => {
+            for (let i = 1; i + 1 < pts.length; i++) addFace(pts[0], pts[i], pts[i + 1], color);
         };
 
-        for (let x = 0; x < mapW; x++) {
-            for (let z = 0; z < mapD; z++) {
-                let layers = parsedMap[x][z];
-                let px = x - mapW / 2 + 0.5;
-                let pz = z - mapD / 2 + 0.5;
-                let isChecker = (x + z) % 2 === 0;
+        const cellAt = (x, y, z) => index.get(x + ',' + y + ',' + z) || null;
 
-                for (let l of layers) {
-                    let col = l.isOdd ? colorOdd : (isChecker ? colorEven1 : colorEven2);
-                    let yB = l.bottom;
-                    let yT = l.top;
-                    
-                    let c_pXpZ = yT, c_mXpZ = yT, c_pXmZ = yT, c_mXmZ = yT, c_center = yT;
+        for (const [key, cell] of index) {
+            const [x, y, z] = key.split(',').map(Number);
+            const type = cell[0], dir = cell[1];
+            const px = x - mapW / 2 + 0.5;
+            const pz = z - mapD / 2 + 0.5;
+            const yB = y * 0.5, yT = yB + 0.5;
+            const col = type === 'slope' ? colorSlope
+                : ((x + z) % 2 === 0 ? colorEven1 : colorEven2);
+            // 四隅: mXmZ, pXmZ, pXpZ, mXpZ
+            const cornerXZ = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+            const topY = cornerXZ.map(([cx, cz]) =>
+                type === 'slope' ? this._slopeCornerY(dir, yB, cx, cz) : yT);
+            const top = cornerXZ.map(([cx, cz], i) => [px + cx * 0.5, topY[i], pz + cz * 0.5]);
+            const bot = cornerXZ.map(([cx, cz]) => [px + cx * 0.5, yB, pz + cz * 0.5]);
 
-                    if (l.isOdd) {
-                        let corners = this.getCornerHeights(parsedMap, mapW, mapD, x, z, yT);
-                        c_pXpZ = corners.pXpZ; c_mXpZ = corners.mXpZ; 
-                        c_pXmZ = corners.pXmZ; c_mXmZ = corners.mXmZ; 
-                        c_center = corners.center;
-                    }
-
-                    const v_mXmZ = [px - 0.5, c_mXmZ, pz - 0.5];
-                    const v_pXmZ = [px + 0.5, c_pXmZ, pz - 0.5];
-                    const v_pXpZ = [px + 0.5, c_pXpZ, pz + 0.5];
-                    const v_mXpZ = [px - 0.5, c_mXpZ, pz + 0.5];
-                    const v_center = [px, c_center, pz];
-                    
-                    const b_mXmZ = [px - 0.5, yB, pz - 0.5];
-                    const b_pXmZ = [px + 0.5, yB, pz - 0.5];
-                    const b_pXpZ = [px + 0.5, yB, pz + 0.5];
-                    const b_mXpZ = [px - 0.5, yB, pz + 0.5];
-
-                    // 【上面】
-                    if (l.isOdd) {
-                        addFace(v_mXmZ, v_center, v_pXmZ, col);
-                        addFace(v_pXmZ, v_center, v_pXpZ, col);
-                        addFace(v_pXpZ, v_center, v_mXpZ, col);
-                        addFace(v_mXpZ, v_center, v_mXmZ, col);
-                    } else {
-                        addQuad(v_mXmZ, v_mXpZ, v_pXpZ, v_pXmZ, col);
-                    }
-
-                    // 【底面】
-                    addQuad(b_mXmZ, b_pXmZ, b_pXpZ, b_mXpZ, col);
-
-                    const checkHidden = (nx, nz, myTopCorner1, myTopCorner2) => {
-                        if (nx < 0 || nx >= mapW || nz < 0 || nz >= mapD) return false;
-                        for(let nl of parsedMap[nx][nz]) {
-                            if (!nl.isOdd && nl.bottom <= yB && nl.top >= Math.max(myTopCorner1, myTopCorner2)) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    };
-
-                    // 【側面】
-                    if (!checkHidden(x, z+1, c_mXpZ, c_pXpZ)) addQuad(b_pXpZ, v_pXpZ, v_mXpZ, b_mXpZ, col); 
-                    if (!checkHidden(x, z-1, c_mXmZ, c_pXmZ)) addQuad(b_mXmZ, v_mXmZ, v_pXmZ, b_pXmZ, col); 
-                    if (!checkHidden(x+1, z, c_pXmZ, c_pXpZ)) addQuad(b_pXmZ, v_pXmZ, v_pXpZ, b_pXpZ, col); 
-                    if (!checkHidden(x-1, z, c_mXmZ, c_mXpZ)) addQuad(b_mXpZ, v_mXpZ, v_mXmZ, b_mXmZ, col); 
+            // 上面: 上に何もなければ描く（坂道は常に描く）
+            const above = cellAt(x, y + 1, z);
+            if (type === 'slope' || !above) {
+                addQuad(top[0], top[3], top[2], top[1], col);
+            }
+            // 底面: 下に何もなければ描く
+            if (!cellAt(x, y - 1, z)) {
+                addQuad(bot[0], bot[1], bot[2], bot[3], col);
+            }
+            // 側面: 4方向（-z, +x, +z, -x）。角インデックスの組と隣セル
+            const sides = [
+                { a: 0, b: 1, nx: x, nz: z - 1 },
+                { a: 1, b: 2, nx: x + 1, nz: z },
+                { a: 2, b: 3, nx: x, nz: z + 1 },
+                { a: 3, b: 0, nx: x - 1, nz: z }
+            ];
+            for (const s of sides) {
+                const neighbor = cellAt(s.nx, y, s.nz);
+                if (neighbor && neighbor[0] === 'full' && type === 'full') continue;
+                if (neighbor && neighbor[0] === 'full' && type === 'slope') {
+                    // 坂道の側面は隣のフルブロックに隠れる部分だけ省く:
+                    // 隣がフルなら坂道側面は全面隠れる（坂道はセル内に収まる）
+                    continue;
                 }
+                if (type === 'full' && neighbor && neighbor[0] === 'slope') {
+                    // 隣の坂道の上面より上に出ている部分だけ描く
+                    const nDir = neighbor[1];
+                    const ca = cornerXZ[s.a], cb = cornerXZ[s.b];
+                    // 共有面における隣坂道の角: 自分の角を隣セル座標へ反転
+                    const hA = this._slopeCornerY(nDir, yB, -ca[0] === 0 ? 0 : (s.nx !== x ? -ca[0] : ca[0]), s.nz !== z ? -ca[1] : ca[1]);
+                    const hB = this._slopeCornerY(nDir, yB, s.nx !== x ? -cb[0] : cb[0], s.nz !== z ? -cb[1] : cb[1]);
+                    addPoly([bot[s.b], bot[s.a],
+                        [top[s.a][0], Math.max(hA, yB), top[s.a][2]],
+                        top[s.a], top[s.b],
+                        [top[s.b][0], Math.max(hB, yB), top[s.b][2]]], col);
+                    continue;
+                }
+                // 通常の側面（坂道は台形/三角形になる）
+                addPoly([bot[s.b], bot[s.a], top[s.a], top[s.b]], col);
             }
         }
 
@@ -239,21 +224,13 @@ window.MapGenerator = {
         geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
         geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
         geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-
-        const material = new THREE.MeshStandardMaterial({ 
-            vertexColors: true, 
-            roughness: 0.8
-        });
-
+        const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8 });
         const mesh = new THREE.Mesh(geometry, material);
         mesh.castShadow = true;
         mesh.receiveShadow = true;
-        
-        const bs = typeof blockSize !== 'undefined' ? blockSize : 10;
+        const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
         mesh.scale.set(bs, bs, bs);
-        
         mesh.userData.isTerrain = true;
-        
         return mesh;
     }
 };
@@ -636,10 +613,9 @@ window.MapManager = {
 
         const mapDataInfo = window.MapList[this.listIndex];
         let mapW = 21, mapD = 21;
-        if (mapDataInfo && window['MapData_' + mapDataInfo.id]) {
-            const mData = window['MapData_' + mapDataInfo.id];
-            mapW = mData.length;
-            mapD = mData[0].length;
+        if (mapDataInfo && window['MapData_' + mapDataInfo.id] && window.MapGenerator) {
+            const dims = window.MapGenerator.mapSize(window['MapData_' + mapDataInfo.id]);
+            if (dims.mapW) { mapW = dims.mapW; mapD = dims.mapD; }
         }
         
         const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
@@ -665,12 +641,9 @@ window.MapManager = {
             const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
             let mapW = 21, mapD = 21;
             
-            if (window['MapData_' + mapId]) {
-                mapW = window['MapData_' + mapId].length;
-                mapD = window['MapData_' + mapId][0].length;
-            } else if (window.MapGenerator && window.MapGenerator.rawMapData.length > 0) {
-                mapW = window.MapGenerator.rawMapData.length;
-                mapD = window.MapGenerator.rawMapData[0].length;
+            if (window.MapGenerator) {
+                const dims = window.MapGenerator.mapSize(window['MapData_' + mapId] || window.MapGenerator.rawMapData);
+                if (dims.mapW) { mapW = dims.mapW; mapD = dims.mapD; }
             }
             
             if (mapData.spawnGrid.row !== undefined && mapData.spawnGrid.col !== undefined) {
@@ -1640,63 +1613,48 @@ window.ItemSystem = {
     // プラグイン（bom_battle / fly_high）の初期一斉出現もここを通る。
     spawnNewItem: function(isOriginator) {
         if (!window.MapGenerator || typeof scene === 'undefined' || !scene) return;
-        if (!Array.isArray(window.MapGenerator.rawMapData)) return;
-        
+        if (!window.MapGenerator.rawMapData) return;
+
         const mapInfo = window.MapGenerator.parseMap();
         const parsedMap = mapInfo.parsedMap;
         const mapW = mapInfo.mapW;
         const mapD = mapInfo.mapD;
-        const rawMap = window.MapGenerator.rawMapData;
         const bs = typeof blockSize !== 'undefined' ? blockSize : 10;
 
         const validSpawns = [];
-        
         for (let x = 1; x < mapW - 1; x++) {
             for (let z = 1; z < mapD - 1; z++) {
-                let str = rawMap[x][z] || "0";
-                let currentY = 0;
-                let isSolid = true;
-                
-                for (let i = str.length - 1; i >= 0; i--) {
-                    let val = parseInt(str[i], 10);
-                    let height = val * 0.5;
-                    
-                    if (isSolid && val > 0) {
-                        let py = currentY + height;
-                        let isOdd = (val % 2 !== 0);
-                        let spaceVal = (i - 1 >= 0) ? parseInt(str[i - 1], 10) : -1;
-                        
-                        // ブロックの上空が空いているかどうかの判定
-                        if (spaceVal > 0 || spaceVal === -1) {
-                            if (isOdd) {
-                                let corners = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, py);
-                                py = corners.center;
-                            }
-                            
-                            // ★ 追加：アイテムの出現高さを論理座標の 10.0（ブロック5個分）以下に制限する
-                            if (py <= 10.0) {
-                                let px = x - mapW / 2 + 0.5;
-                                let pz = z - mapD / 2 + 0.5;
-                                validSpawns.push({ x: px * bs, y: py * bs, z: pz * bs });
-                            }
-                        }
+                const layers = parsedMap[x][z];
+                for (let i = 0; i < layers.length; i++) {
+                    const layer = layers[i];
+                    // 上空が空いている（次のレイヤーまで十分な隙間がある）上面だけ
+                    const gap = (i + 1 < layers.length) ? layers[i + 1].bottom - layer.top : Infinity;
+                    if (gap < 1.0) continue;
+                    let py = layer.top;
+                    if (layer.isOdd) {
+                        py = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, py).center;
                     }
-                    currentY += height;
-                    isSolid = !isSolid;
+                    // アイテムの出現高さを論理座標の 10.0（ブロック5個分）以下に制限する
+                    if (py <= 10.0) {
+                        validSpawns.push({
+                            x: (x - mapW / 2 + 0.5) * bs,
+                            y: py * bs,
+                            z: (z - mapD / 2 + 0.5) * bs
+                        });
+                    }
                 }
             }
         }
-        
-        // 有効な出現位置が1つもない場合（全て高すぎる場合など）のフェイルセーフ
+
         if (validSpawns.length === 0) validSpawns.push({ x: 0, y: 2.0 * bs, z: 0 });
-        
+
         const spawn = validSpawns[Math.floor(Math.random() * validSpawns.length)];
-        const itemYOffset = 1.5; 
+        const itemYOffset = 1.5;
         const pos = { x: spawn.x, y: spawn.y + itemYOffset, z: spawn.z };
         const itemId = 'item_' + this.getMyId() + '_' + Date.now() + '_' + (++this._spawnSeq) + '_' + Math.floor(Math.random() * 1000);
-        
+
         this.placeFieldItem(itemId, pos);
-        
+
         if (isOriginator && window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
             window.MultiplayerManager.sendData({
                 type: 'item_spawn', id: itemId, pos: pos

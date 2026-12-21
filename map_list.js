@@ -1,7 +1,9 @@
 // =====================================
 // map_list.js
 // マップのリストと情報を管理する
-// ★各マップの初期リスポーン地点（列, 行）の定義を追加
+// 各マップはボクセル形式 {size:[W,H,D], blocks:[[x,y,z,"full"|"slope",dir?],...]}
+// （x,zはマス単位、yは半ブロック単位。convert_voxel.py で生成）
+// spawnGrid は初期リスポーン地点で、row=x添字、col=z添字
 // =====================================
 
 window.MapList = [
@@ -10,7 +12,7 @@ window.MapList = [
         title: "デフォルトマップ",
         script: "maps/map_default.js",
         description: "最も基本的な地形のマップです。少人数のミニゲームで遊びやすいスタンダードな構成になっています。",
-        spawnGrid: { col: 12, row: 14 } // 12列目、14行目を初期位置にする
+        spawnGrid: { col: 12, row: 14 } // x=14, z=12
     },
     {
         id: "parking",

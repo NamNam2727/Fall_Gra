@@ -100,7 +100,7 @@ window.MinigamePlugins['dead_zone'] = {
                 if (!layers || layers.length === 0) continue;
                 
                 let topLayer = layers[layers.length - 1];
-                if (topLayer.val === 6) continue; // 外壁除外
+                if (!topLayer.isOdd && topLayer.val === 6) continue; // 外壁除外（坂道上面は除く）
 
                 let yT = topLayer.top;
                 if (topLayer.isOdd) {

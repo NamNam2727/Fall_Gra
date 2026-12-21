@@ -214,7 +214,7 @@ window.MinigamePlugins['crown_chase'] = {
                 if (!layers || layers.length === 0) continue;
                 
                 let topLayer = layers[layers.length - 1];
-                if (topLayer.val === 6) continue; // 障害物などはスキップ
+                if (!topLayer.isOdd && topLayer.val === 6) continue; // 障害物などはスキップ（坂道上面は除く）
 
                 let yT = topLayer.top;
                 if (topLayer.isOdd) {

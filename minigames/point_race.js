@@ -148,45 +148,29 @@ window.MinigamePlugins['point_race'] = {
     collectValidFloors: function() {
         if (!window.MapGenerator) return;
         const { parsedMap, mapW, mapD } = window.MapGenerator.parseMap();
-        const rawMap = window.MapGenerator.rawMapData;
         const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
 
         // アイテム出現と同様に最外周を省く
+        // ボクセル形式: parseMap のレイヤーは連続セルを統合済みで、
+        // 各レイヤーの上面は必ず上空が空いている（旧形式の空白桁判定と等価）
         for (let x = 1; x < mapW - 1; x++) {
             for (let z = 1; z < mapD - 1; z++) {
-                let str = rawMap[x][z] || "0";
-                let currentY = 0;
-                let isSolid = true;
-                
-                // 下から上へ解析
-                for (let i = str.length - 1; i >= 0; i--) {
-                    let val = parseInt(str[i], 10);
-                    let height = val * 0.5;
-                    
-                    if (isSolid && val > 0) {
-                        let py = currentY + height;
-                        let isOdd = (val % 2 !== 0);
-                        let spaceVal = (i - 1 >= 0) ? parseInt(str[i - 1], 10) : -1;
-                        
-                        // ブロックの上空が空いているかどうかの判定
-                        if (spaceVal > 0 || spaceVal === -1) {
-                            if (val !== 6) { // 外壁除外
-                                if (isOdd) {
-                                    let corners = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, py);
-                                    py = corners.center;
-                                }
-                                
-                                // 高さを論理座標の 10.0 以下に制限
-                                if (py <= 10.0) {
-                                    let px = (x - mapW / 2 + 0.5) * bs;
-                                    let pz = (z - mapD / 2 + 0.5) * bs;
-                                    this.validFloors.push({ x: px, y: py * bs, z: pz });
-                                }
-                            }
-                        }
+                let layers = parsedMap[x][z];
+                if (!layers) continue;
+                for (let l of layers) {
+                    if (!l.isOdd && l.val === 6) continue; // 外壁除外（厚さ3ブロックの平らなレイヤー。坂道は除く）
+                    let py = l.top;
+                    if (l.isOdd) {
+                        // 坂道（斜め含む8方向）は中心の高さを使う
+                        let corners = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, py);
+                        py = corners.center;
                     }
-                    currentY += height;
-                    isSolid = !isSolid;
+                    // 高さを論理座標の 10.0 以下に制限
+                    if (py <= 10.0) {
+                        let px = (x - mapW / 2 + 0.5) * bs;
+                        let pz = (z - mapD / 2 + 0.5) * bs;
+                        this.validFloors.push({ x: px, y: py * bs, z: pz });
+                    }
                 }
             }
         }
