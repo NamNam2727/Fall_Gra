@@ -11,9 +11,9 @@
          border: 1px solid #444; padding: 8px; max-height: 40vh; overflow: auto; }
   .pass { color: #7f7; } .fail { color: #f77; } .info { color: #9cf; }
   #clients { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-  .client { flex: 1 1 320px; }
+  .client { flex: 1 1 260px; min-width: 240px; }
   .client h2 { font-size: 14px; margin: 2px 0; }
-  iframe { width: 100%; height: 520px; border: 1px solid #555; background: #87CEEB; }
+  iframe { width: 100%; height: 240px; border: 1px solid #555; background: #87CEEB; }
   label, button { font-size: 14px; margin-right: 8px; }
 </style>
 </head>
@@ -369,6 +369,7 @@ async function runMinigameSuite() {
     [A, B, C].forEach(f => { W(f).MinigameManager.targetStartTime = Date.now() + 100; });
     const started = await waitFor(id + ' プレイ開始', () =>
       W(A).MinigameManager.state === 'PLAYING' && W(B).MinigameManager.state === 'PLAYING' &&
+      W(C).MinigameManager.state === 'PLAYING' &&
       pluginOf(A, id) && pluginOf(A, id).isPlaying && pluginOf(B, id) && pluginOf(B, id).isPlaying, 45000);
     check(id + ': 参加者2人がプレイ開始', started);
     if (!started) {
