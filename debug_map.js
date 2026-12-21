@@ -23,9 +23,12 @@
 //   /dbg_off          デバッグモードOFF
 //   0                 ブラシを削除にする
 //   1                 ブラシをフルブロックにする
-//   2〜9              ブラシを坂道にする（登り方向。テンキー配置の感覚で
-//                     7=北西 8=北 9=北東 / 4=西 6=東 / 2=南 3=南東。
-//                     南西は 1 がフルブロックで使用済みのため 5 に割り当て）
+//   2                 ブラシを坂道（向き自動）にする。置く瞬間に自分が
+//                     向いている方角に最も近い8方向が登り方向になる
+//   3〜9              ブラシを坂道（向き固定）にする（登り方向。テンキー配置の
+//                     感覚で 7=北西 8=北 9=北東 / 4=西 6=東 / 3=南東。
+//                     南西は 1 がフルブロックで使用済みのため 5 に割り当て。
+//                     南向き固定は数字には無く、2 で南を向いて置くか slope south）
 //   full / slope [向き] / erase   言葉でのブラシ選択も可（slope 向き省略時は
 //                     置く瞬間に向いている方向。向きだけの入力 e/ne/東/北東 等でも可）
 //   ブラシ装備中にアイテムスロットをタップ（アイテム使用）すると、
@@ -63,17 +66,24 @@
         east: 'E', west: 'W', south: 'S', north: 'N',
         northeast: 'NE', northwest: 'NW', southeast: 'SE', southwest: 'SW'
     };
+    const DIR_JA = {
+        east: '東', west: '西', south: '南', north: '北',
+        northeast: '北東', northwest: '北西', southeast: '南東', southwest: '南西'
+    };
     const DIR_ARROW = {
         east: '→', west: '←', south: '↓', north: '↑',
         northeast: '↗', northwest: '↖', southeast: '↘', southwest: '↙'
     };
-    // チャット数字入力 → ブラシ。0=削除、1=フルブロック、2〜9=坂道8方向。
-    // 坂道の向きはテンキー配置の感覚（7=北西 8=北 9=北東 / 4=西 6=東 / 2=南 3=南東）。
+    // チャット数字入力 → ブラシ。0=削除、1=フルブロック、2=坂道（向き自動）、
+    // 3〜9=坂道（向き固定）。2 は dir:null で、置く瞬間に向いている方角に
+    // 最も近い8方向が登り方向になる（facingDir）。
+    // 向き固定はテンキー配置の感覚（7=北西 8=北 9=北東 / 4=西 6=東 / 3=南東）。
     // 南西だけは 1 がフルブロックで使用済みのため、空いている 5（中央）に割り当てる。
+    // 南向き固定の数字は無い（2 で南を向いて置くか、言葉で slope south）。
     const DIGIT_BRUSH = {
         '0': { type: 'erase', dir: null },
         '1': { type: 'full', dir: null },
-        '2': { type: 'slope', dir: 'south' },
+        '2': { type: 'slope', dir: null }, // 向き自動（向いている方角に最も近い8方向）
         '3': { type: 'slope', dir: 'southeast' },
         '4': { type: 'slope', dir: 'west' },
         '5': { type: 'slope', dir: 'southwest' },
@@ -238,7 +248,7 @@
         if (currentBrush.type === 'erase') return code + 'erase（削除）';
         return code + (currentBrush.dir
             ? `slope ${DIR_ARROW[currentBrush.dir]}${currentBrush.dir}`
-            : 'slope（向きは向いている方向）');
+            : 'slope（坂道・向き自動）');
     }
 
     function addDebugLog(html) {
@@ -763,7 +773,8 @@
     function showDebugHelp() {
         addDebugLog('<span style="color:#00ffff;">[DEBUG] チャットに数字を入力すると所持アイテム（ブラシ）が変わります' +
             '<br>0=削除　1=フルブロック' +
-            '<br>坂道（登り方向）: 7=北西↖ 8=北↑ 9=北東↗ / 4=西← 5=南西↙ 6=東→ / 2=南↓ 3=南東↘' +
+            '<br>2=坂道（向き自動。向いている方角に最も近い8方向が登り方向になります）' +
+            '<br>坂道・向き固定（登り方向）: 7=北西↖ 8=北↑ 9=北東↗ / 4=西← 5=南西↙ 6=東→ / 3=南東↘' +
             '<br>アイテムスロットをタップ（使用）すると、自分のいるセルのひとつ真下のセルを変更します' +
             '<br>（1=真下から1ブロック分のフルブロック、2〜9=真下から1ブロック上がる坂道、0=真下のブロック削除）' +
             '<br>export=現状のマップデータをコピー（Muse に貼って渡す用）、trim=余白削除、/dbg_off=終了' +
@@ -832,7 +843,7 @@
                     return;
                 }
                 if (tokens.length === 1 && DIGIT_BRUSH[head]) {
-                    // 0=削除 / 1=フルブロック / 2〜9=坂道8方向
+                    // 0=削除 / 1=フルブロック / 2=坂道（向き自動） / 3〜9=坂道（向き固定）
                     const b = DIGIT_BRUSH[head];
                     setBrush({ type: b.type, dir: b.dir, code: head });
                     return;
@@ -847,7 +858,7 @@
                 }
                 if (['slope', '坂道', 'スロープ'].includes(head)) {
                     if (tokens.length === 1) {
-                        setBrush({ type: 'slope', dir: null }); // 向きは置く瞬間の向き
+                        setBrush({ type: 'slope', dir: null, code: '2' }); // 向きは置く瞬間の向き（2と同じ）
                     } else if (tokens.length === 2 && DIR_ALIASES[tokens[1]]) {
                         setBrush({ type: 'slope', dir: DIR_ALIASES[tokens[1]], code: DIR_DIGIT[DIR_ALIASES[tokens[1]]] });
                     } else {
@@ -861,7 +872,7 @@
                 }
                 if (/^[+-]?(\d+|\d+\.\d*|\.\d+)$/.test(trimmedText)) {
                     // 0〜9 以外の数値は誤ってチャット送信されないよう案内して止める
-                    addDebugLog('<span style="color:#ff0000;">[DEBUG] ブラシは 0〜9 の1桁で選んでください（0=削除、1=フルブロック、2〜9=坂道）</span>');
+                    addDebugLog('<span style="color:#ff0000;">[DEBUG] ブラシは 0〜9 の1桁で選んでください（0=削除、1=フルブロック、2=坂道・向き自動、3〜9=坂道・向き固定）</span>');
                     return;
                 }
             }
@@ -927,7 +938,7 @@
                         symbol = DIR_ARROW[currentBrush.dir];
                         label = `${code}slope ${DIR_SHORT[currentBrush.dir]}`;
                     } else {
-                        symbol = '◢'; label = 'slope auto';
+                        symbol = '◢'; label = code + 'slope auto';
                     }
                     slot.innerHTML =
                         `<div style="pointer-events:none; text-align:center; color:white; text-shadow:0 0 5px #ff00ff;">` +
@@ -1060,6 +1071,7 @@
 
         if (type === 'slope') {
             setEntry(x, y, z, type, dir);
+            addDebugLog(`<span style="color:#00ffff;">[DEBUG] 坂道を設置しました（登り方向: ${DIR_JA[dir]}${DIR_ARROW[dir]}${currentBrush.dir ? '' : '・向き自動'}） (${x}, ${y}, ${z})</span>`);
         } else {
             for (let i = 0; i < cellCount; i++) {
                 setEntry(x, y + i, z, type, dir);
