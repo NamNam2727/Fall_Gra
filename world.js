@@ -50,6 +50,12 @@ window.MapGenerator = {
         }
     },
 
+    dimensionsOf: function(data) {
+        const grid = Array.isArray(data) ? data : (data && Array.isArray(data.grid) ? data.grid : null);
+        if (!grid || grid.length === 0 || !Array.isArray(grid[0])) return null;
+        return { mapW: grid.length, mapD: grid[0].length };
+    },
+
     parseMap: function() {
         // マップ未設定のまま呼ばれても例外で呼び出し側のループを止めない
         if (!Array.isArray(this.rawMapData) || this.rawMapData.length === 0 ||
@@ -730,10 +736,9 @@ window.MapManager = {
 
         const mapDataInfo = window.MapList[this.listIndex];
         let mapW = 21, mapD = 21;
-        if (mapDataInfo && window['MapData_' + mapDataInfo.id]) {
-            const mData = window['MapData_' + mapDataInfo.id];
-            mapW = mData.length;
-            mapD = mData[0].length;
+        if (mapDataInfo && window['MapData_' + mapDataInfo.id] && window.MapGenerator) {
+            const dims = window.MapGenerator.dimensionsOf(window['MapData_' + mapDataInfo.id]);
+            if (dims) { mapW = dims.mapW; mapD = dims.mapD; }
         }
         
         const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
@@ -759,9 +764,10 @@ window.MapManager = {
             const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
             let mapW = 21, mapD = 21;
             
-            if (window['MapData_' + mapId]) {
-                mapW = window['MapData_' + mapId].length;
-                mapD = window['MapData_' + mapId][0].length;
+            const dims = window.MapGenerator ? window.MapGenerator.dimensionsOf(window['MapData_' + mapId]) : null;
+            if (dims) {
+                mapW = dims.mapW;
+                mapD = dims.mapD;
             } else if (window.MapGenerator && window.MapGenerator.rawMapData.length > 0) {
                 mapW = window.MapGenerator.rawMapData.length;
                 mapD = window.MapGenerator.rawMapData[0].length;
