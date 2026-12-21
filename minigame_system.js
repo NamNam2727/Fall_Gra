@@ -18,6 +18,7 @@ Object.assign(window.MinigameManager, {
     myVote: null,
     
     proposeEndTime: 0,
+    _proposeGraceFor: null,
     targetStartTime: 0, 
     targetEndTime: 0,
     earliestReadyTime: Infinity,
@@ -40,6 +41,21 @@ Object.assign(window.MinigameManager, {
             if (this.currentProposal && this.currentProposal.votes) {
                 this.currentProposal.votes[String(msg.userId)] = msg.vote;
                 if (typeof this.checkProposingStatus === 'function') this.checkProposingStatus();
+                // 受付終了後の猶予中なら、参加者が揃った時点で待たずに開始する
+                if (this.state === 'PROPOSING' && this._proposeGraceFor === this.currentProposal.timestamp &&
+                    typeof this.endProposingAndPrepare === 'function') {
+                    this.endProposingAndPrepare();
+                }
+            }
+        } else if (msg.type === 'mg_vote_request') {
+            // 申請者が受付終了時に投票の再送を求めたら、自分の投票を送り直す。
+            // 重いマップ等で投票メッセージの処理が遅れても取りこぼさないため。
+            if (this.state === 'PROPOSING' && this.currentProposal &&
+                this.currentProposal.timestamp === msg.timestamp &&
+                this.myVote !== null && this.myVote !== undefined &&
+                window.MultiplayerManager) {
+                const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+                window.MultiplayerManager.sendData({ type: 'mg_vote', userId: myId, vote: this.myVote });
             }
         } else if (msg.type === 'mg_cancel') {
             if (typeof this.cancelProposal === 'function') this.cancelProposal(msg.reason);
@@ -416,6 +432,7 @@ Object.assign(window.MinigameManager, {
         };
 
         this.state = 'PROPOSING';
+        this._proposeGraceFor = null;
         this.myVote = true;
         this.earliestReadyTime = Infinity;
         this.proposeEndTime = timestamp + 60000; 
@@ -461,6 +478,7 @@ Object.assign(window.MinigameManager, {
         }
 
         this.state = 'PROPOSING';
+        this._proposeGraceFor = null;
         this.currentProposal = proposal;
         this.myVote = null;
         this.earliestReadyTime = Infinity;
@@ -483,6 +501,7 @@ Object.assign(window.MinigameManager, {
         // プラグインの後始末（差し替えた関数・UI・地形非表示等の復元）を必ず行う。
         const wasInGame = (this.state === 'PLAYING' || this.state === 'COUNTDOWN');
         this.state = 'IDLE';
+        this._proposeGraceFor = null;
         this.currentProposal = null;
         this.myVote = null;
         this.resultData = [];
@@ -677,9 +696,33 @@ Object.assign(window.MinigameManager, {
         }
 
         if (joinCount >= 2 || (joinCount === 1 && isProposerJoined && totalUsers === 1)) {
+            this._proposeGraceFor = null;
             if (typeof this.startCountdownPrepare === 'function') this.startCountdownPrepare();
+        } else if (this._proposeGraceFor !== this.currentProposal.timestamp) {
+            // 投票がまだ届いていないだけの可能性があるため、即キャンセルせず
+            // 一度だけ猶予を設ける。重いマップではクライアントの処理が遅れ、
+            // 受付終了時点で投票メッセージが未処理のことがある。
+            // 特に非申請者が不完全な投票記録で全員へキャンセルを送ると、
+            // 申請者側では参加者が揃っていてもゲームが潰れてしまう。
+            this._proposeGraceFor = this.currentProposal.timestamp;
+            const isProposer = String(this.currentProposal.proposerId) === myIdForCount;
+            this.proposeEndTime = Date.now() + (isProposer ? 5000 : 10000);
+            if (window.MultiplayerManager) {
+                if (isProposer) {
+                    window.MultiplayerManager.sendData({ type: 'mg_vote_request', timestamp: this.currentProposal.timestamp });
+                } else if (this.myVote !== null && this.myVote !== undefined) {
+                    window.MultiplayerManager.sendData({ type: 'mg_vote', userId: myIdForCount, vote: this.myVote });
+                }
+            }
+            if (typeof this.startProposingTimer === 'function') this.startProposingTimer();
         } else {
-            if (window.MultiplayerManager) window.MultiplayerManager.sendData({ type: 'mg_cancel', reason: '参加者が集まりませんでした。（申請者のみ）' });
+            this._proposeGraceFor = null;
+            const isProposer = String(this.currentProposal.proposerId) === myIdForCount;
+            // キャンセルの全体通知は申請者だけが行う。非申請者は自分の画面だけ閉じる
+            // （申請者が退出していた場合も、各自の猶予切れで閉じられる）。
+            if (isProposer && window.MultiplayerManager) {
+                window.MultiplayerManager.sendData({ type: 'mg_cancel', reason: '参加者が集まりませんでした。（申請者のみ）' });
+            }
             this.cancelProposal("参加者が集まりませんでした。（申請者のみ）");
         }
     },

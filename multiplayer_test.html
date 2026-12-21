@@ -299,9 +299,19 @@ async function run() {
   const game = W(A).MinigameList.find(g => g.id === 'coin_rush');
   W(A).MinigameManager.proposeGame(game);
   await waitFor('ミニゲーム申請が届く', () =>
-    W(B).MinigameManager.state === 'PROPOSING' && W(C).MinigameManager.state === 'PROPOSING');
+    W(B).MinigameManager.state === 'PROPOSING' && W(C).MinigameManager.state === 'PROPOSING' &&
+    W(Df).MinigameManager.state === 'PROPOSING');
   W(B).MinigameManager.sendMyVote(true);
-  await sleep(800);
+  // 重いマップ（お城）では各クライアントの処理が遅れ、固定800msでは
+  // Bの投票がAへ届く前に受付終了を強制してしまう。全員への伝播を待つ。
+  await waitFor('B投票の伝播', () =>
+    [A, C, Df].every(f => W(f).MinigameManager.currentProposal &&
+      W(f).MinigameManager.currentProposal.votes['1002'] === true), 30000);
+  log('診断: 受付終了直前 votes A=' + JSON.stringify(W(A).MinigameManager.currentProposal?.votes) +
+      ' B=' + JSON.stringify(W(B).MinigameManager.currentProposal?.votes) +
+      ' C=' + JSON.stringify(W(C).MinigameManager.currentProposal?.votes) +
+      ' D=' + JSON.stringify(W(Df).MinigameManager.currentProposal?.votes), 'info');
+  await sleep(300);
   // 受付時間切れを各クライアントで再現する
   [A, B, C, Df].forEach(f => { try { W(f).MinigameManager.endProposingAndPrepare(); } catch (e) {} });
   await waitFor('ミニゲーム開始状態へ', () =>
