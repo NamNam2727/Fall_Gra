@@ -31,8 +31,8 @@ window.MapList = [
         id: "castle",
         title: "お城",
         script: "maps/map_castle.js",
-        description: "地下室から屋上まで4層のお城です。部屋と隠れる場所がたくさんあります。かくれんぼや大人数のミニゲームに。",
-        spawnGrid: { col: 25, row: 14 } // 1F玄関ホール
+        description: "堀と城壁に囲まれたお城です。橋を渡って門から入り、1F・2F・屋上まで登れます。西の庭や堀の中も歩けます。かくれんぼや大人数のミニゲームに。",
+        spawnGrid: { col: 42, row: 18 } // 東の高台、門橋の正面
     },
     {
         id: "athletic",
