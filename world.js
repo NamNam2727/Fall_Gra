@@ -64,6 +64,21 @@ window.MapGenerator = {
     // ブロックが占める高さ（半ブロック単位）。slope は1ブロック分。
     blockHeight: function(type) { return type === 'slope' ? 2 : 1; },
 
+    // 指定列で最も高い地形上面の中心高さ（半ブロック単位）。
+    // slope の中心は上面から半ブロック下。地形が無ければ null。
+    // スポーン高度をマップごとの地面に合わせるために使う。
+    getColumnSurfaceUnits: function(data, x, z) {
+        if (!data || !Array.isArray(data.blocks)) return null;
+        let surface = null;
+        for (const b of data.blocks) {
+            if (!Array.isArray(b) || b[0] !== x || b[2] !== z) continue;
+            const top = b[1] + this.blockHeight(b[3]);
+            const centerTop = b[3] === 'slope' ? top - 1 : top;
+            if (surface === null || centerTop > surface) surface = centerTop;
+        }
+        return surface;
+    },
+
     setBlock: function(x, y, z, type, dir) {
         const data = this.rawMapData;
         if (!data || !Array.isArray(data.blocks) || !Array.isArray(data.size)) return false;
@@ -752,14 +767,30 @@ window.MapManager = {
             const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
             let mapW = 21, mapD = 21;
             
+            const terrainData = window['MapData_' + mapId] ||
+                (mapId === this.currentMapId && window.MapGenerator
+                    ? window.MapGenerator.rawMapData : null);
             if (window.MapGenerator) {
-                const dims = window.MapGenerator.mapSize(window['MapData_' + mapId] || window.MapGenerator.rawMapData);
+                const dims = window.MapGenerator.mapSize(terrainData);
                 if (dims.mapW) { mapW = dims.mapW; mapD = dims.mapD; }
             }
-            
+
             if (mapData.spawnGrid.row !== undefined && mapData.spawnGrid.col !== undefined) {
                 px = (mapData.spawnGrid.row - mapW / 2 + 0.5) * bs;
                 pz = (mapData.spawnGrid.col - mapD / 2 + 0.5) * bs;
+
+                // 出現高度は固定値ではなく、スポーン列の地面の少し上にする。
+                // お城のように地面が旧固定値20より高いマップでは、地面より
+                // 下に出現して落下してしまうため。yは半ブロック単位なので
+                // ワールド高さは units * (bs / 2)。
+                if (window.MapGenerator &&
+                    typeof window.MapGenerator.getColumnSurfaceUnits === 'function') {
+                    const surfaceUnits = window.MapGenerator.getColumnSurfaceUnits(
+                        terrainData, mapData.spawnGrid.row, mapData.spawnGrid.col);
+                    if (surfaceUnits !== null) {
+                        py = surfaceUnits * (bs / 2) + 0.5;
+                    }
+                }
             }
         }
         return new THREE.Vector3(px, py, pz);
