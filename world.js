@@ -2254,7 +2254,9 @@ window.ItemEffects = {
             if (this.knockback.timer > 0) {
                 let moveDist = this.knockback.speed * delta;
                 
-                let rayOrigin = new THREE.Vector3(player.position.x, player.position.y + 1.5, player.position.z);
+                // 判定の高さはプレイヤー本体(上面0.4)の範囲内にする。
+                // 高い位置で判定すると天井ブロックに当たって横の吹き飛びが止まる
+                let rayOrigin = new THREE.Vector3(player.position.x, player.position.y + 0.3, player.position.z);
                 let ray = new THREE.Raycaster(rayOrigin, this.knockback.dir);
                 
                 let terrainMap = window.mapMesh || (scene.children.find(c => c.userData && c.userData.isTerrain) || null);
@@ -3541,7 +3543,8 @@ window.updatePlayer = function(delta, ctx = window.mainContext) {
     const nextZ = ctx.player.position.z + mZ;
     let margin = pRadius * 0.8; 
     let wallCheckY = ctx.player.position.y + myStepHeight * 0.8; 
-    let headCheckY = ctx.player.position.y + pRadius * 1.8; 
+    // 壁判定の上側もプレイヤー本体(上面0.4)の範囲内にする（天井近くの横移動が止まらないように）
+    let headCheckY = ctx.player.position.y + 0.45;
 
     let canMoveX = true;
     if (Math.abs(mX) > 0.001 && terrainMeshes.length > 0) {
