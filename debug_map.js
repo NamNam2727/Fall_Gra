@@ -11,21 +11,27 @@
 //   x,z はマス単位（1マス = blockSize = 4）、y,H は半ブロック単位（1単位 = 2ワールド）。
 //   full は半ブロック高さ（1単位）。slope は1ブロック高さ（2単位）で、
 //   エントリの y が底面、上面は低い側=y・高い側=y+2 まで斜めに上がる。
-//   full ブラシは1ブロック分として足元セル y と y+1 に full セルを2つ置き、
-//   slope ブラシは足元 y に slope を1つ置く（y+1 も坂道が占める）。
-//   erase は足元セルのブロックを消す（slope の上半分でも坂道ごと消える）。
+//   対象は自分のいるセルのひとつ真下のセル（対象 y = 足元セル y - 1）。
+//   full ブラシは1ブロック分として対象 y と y+1 に full セルを2つ置き、
+//   slope ブラシは対象 y に slope を1つ置く（y+1 も坂道が占める）。
+//   erase は対象セルのブロックを消す（slope の上半分でも坂道ごと消える）。
 //   dir は8方向: east/west/south/north/northeast/northwest/southeast/southwest
 //   （east=+x, west=-x, south=+z, north=-z）。
 //
 // 操作（デバッグモード中、チャット入力）:
 //   /dbg_map          デバッグモードON（浮遊・半透明）
 //   /dbg_off          デバッグモードOFF
-//   full              ブラシを full にする（平地/ブロックでも可）
-//   slope [向き]      ブラシを坂道にする（坂道/スロープでも可。向き省略時は
+//   0                 ブラシを削除にする
+//   1                 ブラシをフルブロックにする
+//   2〜9              ブラシを坂道にする（登り方向。テンキー配置の感覚で
+//                     7=北西 8=北 9=北東 / 4=西 6=東 / 2=南 3=南東。
+//                     南西は 1 がフルブロックで使用済みのため 5 に割り当て）
+//   full / slope [向き] / erase   言葉でのブラシ選択も可（slope 向き省略時は
 //                     置く瞬間に向いている方向。向きだけの入力 e/ne/東/北東 等でも可）
-//   erase             ブラシを消しゴムにする（del/消す/0 でも可）
-//   ブラシ装備中にアイテムスロットをタップすると、足元セルに置く/消す。
-//   export            新形式のJSコードをクリップボードへコピー
+//   ブラシ装備中にアイテムスロットをタップ（アイテム使用）すると、
+//   自分のいるセルのひとつ真下のセルを変更する。
+//   export            現状のマップデータ（新形式JSコード）をクリップボードへコピー。
+//                     コピーしたデータを Muse に渡せば maps/map_<id>.js へ適用できる
 //   trim              ブロックのない外周の余白を削る
 //   help              操作方法を表示
 //   「マップ入出力」ボタンから import/export ウィンドウも使える。
@@ -36,7 +42,7 @@
     let isDebugInit = false;
     // ブラシ: {type:'full'|'slope'|'erase', dir:8方向 or null}
     // slope で dir が null の場合は、置く瞬間に向いている方向を使う
-    let currentBrush = { type: 'full', dir: null };
+    let currentBrush = { type: 'full', dir: null, code: '1' };
     window._isDebugMapMode = false;
 
     let origOpenSelector = null;
@@ -61,6 +67,27 @@
         east: '→', west: '←', south: '↓', north: '↑',
         northeast: '↗', northwest: '↖', southeast: '↘', southwest: '↙'
     };
+    // チャット数字入力 → ブラシ。0=削除、1=フルブロック、2〜9=坂道8方向。
+    // 坂道の向きはテンキー配置の感覚（7=北西 8=北 9=北東 / 4=西 6=東 / 2=南 3=南東）。
+    // 南西だけは 1 がフルブロックで使用済みのため、空いている 5（中央）に割り当てる。
+    const DIGIT_BRUSH = {
+        '0': { type: 'erase', dir: null },
+        '1': { type: 'full', dir: null },
+        '2': { type: 'slope', dir: 'south' },
+        '3': { type: 'slope', dir: 'southeast' },
+        '4': { type: 'slope', dir: 'west' },
+        '5': { type: 'slope', dir: 'southwest' },
+        '6': { type: 'slope', dir: 'east' },
+        '7': { type: 'slope', dir: 'northwest' },
+        '8': { type: 'slope', dir: 'north' },
+        '9': { type: 'slope', dir: 'northeast' }
+    };
+    const DIR_DIGIT = {};
+    Object.keys(DIGIT_BRUSH).forEach(k => {
+        const b = DIGIT_BRUSH[k];
+        if (b.type === 'slope') DIR_DIGIT[b.dir] = k;
+    });
+
     const DIR_ALIASES = {
         east: 'east', e: 'east', '東': 'east',
         west: 'west', w: 'west', '西': 'west',
@@ -142,7 +169,11 @@
         if (mg && typeof mg.getBlock === 'function') {
             try {
                 const b = mg.getBlock(x, y, z);
-                return (Array.isArray(b) && b[0] === x && b[1] === y && b[2] === z) ? b : null;
+                if (Array.isArray(b) && b[0] === x && b[1] === y && b[2] === z) return b;
+                // slope の上半分（底面 y-1）も対象にする
+                const below = mg.getBlock(x, y - 1, z);
+                return (Array.isArray(below) && below[3] === 'slope' &&
+                        below[0] === x && below[1] === y - 1 && below[2] === z) ? below : null;
             } catch (e) { /* 下の直接検索にフォールバック */ }
         }
         const data = getMapData();
@@ -172,7 +203,8 @@
         syncMapDataRef();
     }
 
-    // プレイヤーの足元セル。x,z はマス添字、y は半ブロック単位
+    // 変更対象セル = 自分のいるセルのひとつ真下。x,z はマス添字、y は半ブロック単位。
+    // 足元セル（立っている面の高さのセル）の1つ下を返す。
     function getTargetCell() {
         if (typeof player === 'undefined' || !player || !window.MapGenerator) return null;
         const data = getMapData();
@@ -182,9 +214,10 @@
         return {
             data, bs, W: dims.W, H: dims.H, D: dims.D,
             x: Math.round(player.position.x / bs + dims.W / 2 - 0.5),
-            // 足元ちょうど（ブロック上面に立っている）場合はその上面の高さのセルになる。
+            // 足元ちょうど（ブロック上面に立っている）場合はその上面の高さが
+            // 自分のいるセル。そのひとつ真下が対象。
             // 浮動小数点の誤差で1つ下にならないよう僅かに足す
-            y: Math.floor((player.position.y + 0.01) / (bs / 2)),
+            y: Math.floor((player.position.y + 0.01) / (bs / 2)) - 1,
             z: Math.round(player.position.z / bs + dims.D / 2 - 0.5)
         };
     }
@@ -200,11 +233,12 @@
     }
 
     function brushLabel() {
-        if (currentBrush.type === 'full') return 'full';
-        if (currentBrush.type === 'erase') return 'erase';
-        return currentBrush.dir
+        const code = currentBrush.code ? `[${currentBrush.code}] ` : '';
+        if (currentBrush.type === 'full') return code + 'full（フルブロック）';
+        if (currentBrush.type === 'erase') return code + 'erase（削除）';
+        return code + (currentBrush.dir
             ? `slope ${DIR_ARROW[currentBrush.dir]}${currentBrush.dir}`
-            : 'slope（向きは向いている方向）';
+            : 'slope（向きは向いている方向）');
     }
 
     function addDebugLog(html) {
@@ -377,7 +411,7 @@
                     coordPosUI.innerText = '新形式マップなし';
                     coordValUI.innerText = '対象: -';
                 } else {
-                    coordPosUI.innerText = `x:${cell.x} y:${cell.y} z:${cell.z}`;
+                    coordPosUI.innerText = `真下 x:${cell.x} y:${cell.y} z:${cell.z}`;
                     const entry = entryAt(cell.x, cell.y, cell.z);
                     let val = 'なし';
                     if (entry) {
@@ -385,7 +419,7 @@
                             ? `slope ${DIR_ARROW[entry[4]] || ''}${DIR_SHORT[entry[4]] || entry[4] || ''}`
                             : String(entry[3]);
                     }
-                    coordValUI.innerText = `対象: ${val}`;
+                    coordValUI.innerText = `真下のブロック: ${val}`;
                 }
             }
             requestAnimationFrame(loop);
@@ -476,10 +510,14 @@
     // 成功/失敗をログに出し、Promise<boolean> を返す
     function exportMapToClipboard() {
         const text = buildMapExportText();
+        const data = getMapData();
+        const info = data
+            ? `（${currentMapId()} size:[${resolveDims(data).W}, ${resolveDims(data).H}, ${resolveDims(data).D}] blocks:${normalizeBlocks(data.blocks, false).length}）`
+            : '';
         const logResult = (ok) => {
             addDebugLog(ok
-                ? '<span style="color:#00ff00;">クリップボードにエクスポートしました！</span>'
-                : '<span style="color:#ff0000;">コピーに失敗しました。</span>');
+                ? `<span style="color:#00ff00;">マップデータをクリップボードにコピーしました！${info}<br>そのまま Muse に貼って渡してください。</span>`
+                : '<span style="color:#ff0000;">コピーに失敗しました。もう一度 export するか、「マップ入出力」ボタンのエクスポートを試してください。</span>');
             return ok;
         };
         if (!text) return Promise.resolve(logResult(false));
@@ -723,9 +761,13 @@
     // 3. チャットとUIフック
     // ==========================================
     function showDebugHelp() {
-        addDebugLog('<span style="color:#00ffff;">[DEBUG] ブラシ選択: full / slope [向き] / erase（0）' +
-            '<br>向きは8方向: east west south north northeast northwest southeast southwest（e/ne/東/北東 等も可、省略時は向いている方向）' +
-            '<br>スロットタップで置く/消す（full=足元 y と y+1 の2セル、slope=足元 y から1ブロック上がる坂道、erase=足元ブロック削除）。export=コピー、trim=余白削除、/dbg_off=終了</span>');
+        addDebugLog('<span style="color:#00ffff;">[DEBUG] チャットに数字を入力すると所持アイテム（ブラシ）が変わります' +
+            '<br>0=削除　1=フルブロック' +
+            '<br>坂道（登り方向）: 7=北西↖ 8=北↑ 9=北東↗ / 4=西← 5=南西↙ 6=東→ / 2=南↓ 3=南東↘' +
+            '<br>アイテムスロットをタップ（使用）すると、自分のいるセルのひとつ真下のセルを変更します' +
+            '<br>（1=真下から1ブロック分のフルブロック、2〜9=真下から1ブロック上がる坂道、0=真下のブロック削除）' +
+            '<br>export=現状のマップデータをコピー（Muse に貼って渡す用）、trim=余白削除、/dbg_off=終了' +
+            '<br>言葉での選択も可: full / slope [向き] / erase</span>');
     }
 
     // ブラシを選んでスロットに装備する
@@ -789,31 +831,37 @@
                     trimMap();
                     return;
                 }
-                if (['full', '平地', 'ブロック'].includes(head) && tokens.length === 1) {
-                    setBrush({ type: 'full', dir: null });
+                if (tokens.length === 1 && DIGIT_BRUSH[head]) {
+                    // 0=削除 / 1=フルブロック / 2〜9=坂道8方向
+                    const b = DIGIT_BRUSH[head];
+                    setBrush({ type: b.type, dir: b.dir, code: head });
                     return;
                 }
-                if (['erase', 'del', 'delete', '消す', '削除', '0'].includes(head) && tokens.length === 1) {
-                    setBrush({ type: 'erase', dir: null });
+                if (['full', '平地', 'ブロック'].includes(head) && tokens.length === 1) {
+                    setBrush({ type: 'full', dir: null, code: '1' });
+                    return;
+                }
+                if (['erase', 'del', 'delete', '消す', '削除'].includes(head) && tokens.length === 1) {
+                    setBrush({ type: 'erase', dir: null, code: '0' });
                     return;
                 }
                 if (['slope', '坂道', 'スロープ'].includes(head)) {
                     if (tokens.length === 1) {
                         setBrush({ type: 'slope', dir: null }); // 向きは置く瞬間の向き
                     } else if (tokens.length === 2 && DIR_ALIASES[tokens[1]]) {
-                        setBrush({ type: 'slope', dir: DIR_ALIASES[tokens[1]] });
+                        setBrush({ type: 'slope', dir: DIR_ALIASES[tokens[1]], code: DIR_DIGIT[DIR_ALIASES[tokens[1]]] });
                     } else {
                         addDebugLog('<span style="color:#ff0000;">[DEBUG] 向きは east/west/south/north/northeast/northwest/southeast/southwest のどれかで指定してください</span>');
                     }
                     return;
                 }
                 if (tokens.length === 1 && DIR_ALIASES[head]) {
-                    setBrush({ type: 'slope', dir: DIR_ALIASES[head] });
+                    setBrush({ type: 'slope', dir: DIR_ALIASES[head], code: DIR_DIGIT[DIR_ALIASES[head]] });
                     return;
                 }
                 if (/^[+-]?(\d+|\d+\.\d*|\.\d+)$/.test(trimmedText)) {
-                    // 旧・数値ブラシは廃止。誤ってチャット送信されないよう案内して止める
-                    addDebugLog('<span style="color:#ff0000;">[DEBUG] 数値ブラシは廃止しました。full / slope [向き] / erase で選んでください</span>');
+                    // 0〜9 以外の数値は誤ってチャット送信されないよう案内して止める
+                    addDebugLog('<span style="color:#ff0000;">[DEBUG] ブラシは 0〜9 の1桁で選んでください（0=削除、1=フルブロック、2〜9=坂道）</span>');
                     return;
                 }
             }
@@ -870,13 +918,14 @@
                     slot.style.border = '2px solid #ff00ff';
                     slot.style.boxShadow = '0 0 10px #ff00ff';
                     let symbol, label;
+                    const code = currentBrush.code ? currentBrush.code + ' ' : '';
                     if (currentBrush.type === 'full') {
-                        symbol = '■'; label = 'full';
+                        symbol = '■'; label = code + 'full';
                     } else if (currentBrush.type === 'erase') {
-                        symbol = '✕'; label = 'erase';
+                        symbol = '✕'; label = code + 'erase';
                     } else if (currentBrush.dir) {
                         symbol = DIR_ARROW[currentBrush.dir];
-                        label = `slope ${DIR_SHORT[currentBrush.dir]}`;
+                        label = `${code}slope ${DIR_SHORT[currentBrush.dir]}`;
                     } else {
                         symbol = '◢'; label = 'slope auto';
                     }
@@ -984,7 +1033,7 @@
         const { y } = cell;
 
         if (currentBrush.type === 'erase') {
-            // 足元セルのブロックを消す（slope の上半分なら坂道ごと）
+            // 真下セルのブロックを消す（slope の上半分なら坂道ごと）
             const entry = entryAt(cell.x, y, cell.z);
             if (!entry) {
                 addDebugLog(`<span style="color:#ffaa00;">[DEBUG] (${cell.x}, ${y}, ${cell.z}) には消すブロックがありません</span>`);
@@ -1001,7 +1050,7 @@
         }
         const type = currentBrush.type;
         const dir = type === 'slope' ? (currentBrush.dir || facingDir()) : null;
-        // full は1ブロック分として y と y+1 の2セル、slope は y に1エントリで
+        // full は1ブロック分として真下 y と y+1 の2セル、slope は真下 y に1エントリで
         // y から y+2 まで上がる（y+1 も占める）。重なる既存ブロックは置き換える。
         const cellCount = 2;
 
