@@ -26,6 +26,20 @@ window.MapList = [
         script: "maps/map_cross.js",
         description: "見晴らしのいい狭い十字架マップです。壁も少ないので、落ちないように気を付けてね。",
         spawnGrid: { col: 12, row: 12 } // 十字のスタート地点になりそうな場所
+    },
+    {
+        id: "castle",
+        title: "お城",
+        script: "maps/map_castle.js",
+        description: "地下室から屋上まで4層のお城です。部屋と隠れる場所がたくさんあります。かくれんぼや大人数のミニゲームに。",
+        spawnGrid: { col: 25, row: 14 } // 1F玄関ホール
+    },
+    {
+        id: "athletic",
+        title: "アスレチック",
+        script: "maps/map_athletic.js",
+        description: "細長く伸びるアスレチックコースです。飛び石・細い橋・塔を登ってゴールの展望台を目指そう。落下注意！",
+        spawnGrid: { col: 46, row: 6 } // スタート広場
     }
 
 ];

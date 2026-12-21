@@ -244,21 +244,23 @@ async function run() {
     !!(seen && seen.mesh && isFinite(seen.mesh.position.x) && isFinite(seen.mesh.position.y)));
 
   // マップ変更（立体駐車場）: A申請 → B/C承諾
-  W(A).MapManager.listIndex = W(A).MapList.findIndex(m => m.id === 'parking');
+  const targetMap = new URLSearchParams(location.search).get('map') || 'parking';
+  W(A).MapManager.listIndex = W(A).MapList.findIndex(m => m.id === targetMap);
   W(A).MapManager.proposeMapChange();
   await waitFor('B/Cにマップ申請が届く', () =>
     W(B).MapManager.state === 'PROPOSING' && W(C).MapManager.state === 'PROPOSING');
   W(B).MapManager.sendVote(true);
   W(C).MapManager.sendVote(true);
   await waitFor('全員が立体駐車場へ切替', () =>
-    [A, B, C].every(f => W(f).MapManager.currentMapId === 'parking' && W(f).mapMesh), 30000);
+    [A, B, C].every(f => W(f).MapManager.currentMapId === targetMap && W(f).mapMesh), 30000);
   const attrOk = [A, B, C].every(f => {
     const g = W(f).mapMesh.geometry;
     return g.attributes.position.count > 0 &&
       g.attributes.position.count === g.attributes.normal.count &&
       g.attributes.position.count === g.attributes.color.count;
   });
-  check('マップ変更: 全員が立体駐車場で地形メッシュが描画可能な状態', attrOk);
+  check('マップ変更: 全員が' + targetMap + 'で地形メッシュが描画可能な状態', attrOk);
+  log('マップ診断: ' + targetMap + ' vertices=' + W(A).mapMesh.geometry.attributes.position.count, 'info');
 
   // ネット設置の共有
   W(A).ItemSystem.mySlotItem = 'net';
@@ -277,8 +279,8 @@ async function run() {
   const Df = await makeClient('D', { name: 'Dave', user_id: 1004, portrait: '' });
   await joinViaUi(Df, roomId);
   await waitFor('Dゲーム起動', () => ready(Df), 60000);
-  await waitFor('Dが現在のマップに追従', () => W(Df).MapManager.currentMapId === 'parking', 30000);
-  check('途中入室: 現在のマップ（立体駐車場）に追従する', W(Df).MapManager.currentMapId === 'parking');
+  await waitFor('Dが現在のマップに追従', () => W(Df).MapManager.currentMapId === targetMap, 30000);
+  check('途中入室: 現在のマップに追従する', W(Df).MapManager.currentMapId === targetMap);
   await waitFor('Dに既存ネットが同期', () => W(Df).ItemEffects.activeNets.length >= 1, 15000);
   check('途中入室: 既存ネットが同期される', W(Df).ItemEffects.activeNets.length >= 1);
 
