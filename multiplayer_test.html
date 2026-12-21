@@ -375,7 +375,8 @@ async function runMinigameSuite() {
     if (!started) {
       [A, B, C].forEach((f, i) => log('診断 ' + id + ' client' + i + ': state=' + W(f).MinigameManager.state +
         ' myVote=' + W(f).MinigameManager.myVote + ' spectator=' + !!W(f).isSpectatorMode +
-        ' pluginPlaying=' + !!(pluginOf(f, id) && pluginOf(f, id).isPlaying), 'info'));
+        ' pluginPlaying=' + !!(pluginOf(f, id) && pluginOf(f, id).isPlaying) +
+        ' logTail=' + ((D(f).getElementById('chatLogContent') || {}).textContent || '').slice(-160), 'info'));
       [A, B, C].forEach(f => { const mgr = W(f).MinigameManager;
         if (mgr.state === 'PLAYING' || mgr.state === 'COUNTDOWN') { try { mgr.endGame(); } catch (e) {} }
         if (mgr.state !== 'IDLE') mgr.state = 'IDLE';
