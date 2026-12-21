@@ -363,6 +363,9 @@ async function runMinigameSuite() {
       W(A).MinigameManager.currentProposal && W(A).MinigameManager.currentProposal.votes['1002'] === true &&
       W(C).MinigameManager.currentProposal && W(C).MinigameManager.currentProposal.votes['1002'] === true, 15000);
     await sleep(300);
+    log('診断 ' + id + ' 受付終了直前 votes A=' + JSON.stringify(W(A).MinigameManager.currentProposal?.votes) +
+      ' B=' + JSON.stringify(W(B).MinigameManager.currentProposal?.votes) +
+      ' C=' + JSON.stringify(W(C).MinigameManager.currentProposal?.votes), 'info');
     [A, B, C].forEach(f => { try { W(f).MinigameManager.endProposingAndPrepare(); } catch (e) {} });
     await sleep(300);
     // カウントダウン待ち時間を短縮（開始時刻を現在に寄せる）
