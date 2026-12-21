@@ -22,7 +22,7 @@
 <p>偽Gravity SDK＋仮想ルーム中継で複数クライアントを同時に動かし、同期を自動照合します。
 実GRAVITYサーバーには接続しません。</p>
 <label>中継遅延(ms) <input id="delay" type="number" value="30" min="0" max="3000" style="width:70px"></label>
-<button id="run">検証を実行</button>
+<button id="run">基本検証を実行</button><button id="run-mg">ミニゲーム全種を検証</button>
 <span id="summary">未実行</span>
 <div id="log"></div>
 <div id="clients"></div>
@@ -83,6 +83,9 @@ window.addEventListener('message', (ev) => {
       type: 'aitools_game_sendmsg',
       data: { user_id: d.user.user_id, user_name: d.user.name, msg_data: d.message }
     });
+  } else if (d.kind === 'client-error') {
+    log('CLIENT ERROR [' + d.clientId + ']: ' + d.message, 'fail');
+    clientErrors.push(d.clientId + ': ' + d.message);
   } else if (d.kind === 'exit') {
     const roomId = clientRoom.get(d.clientId);
     const room = rooms.get(roomId);
@@ -107,6 +110,10 @@ function fakeSdkSource(clientId, user) {
     const CLIENT_ID = ${JSON.stringify(clientId)};
     const USER = ${JSON.stringify(user)};
     let rpcSeq = 0; const pending = new Map(); let receiveCb = null;
+    window.addEventListener('error', (e) => {
+      parent.postMessage({ __vt: 1, kind: 'client-error', clientId: CLIENT_ID,
+        message: String(e.message || e.error || 'unknown') }, '*');
+    });
     window.addEventListener('message', (ev) => {
       const d = ev.data; if (!d || d.__vt !== 1) return;
       if (d.kind === 'rpc-result' && pending.has(d.id)) { pending.get(d.id)(d.result); pending.delete(d.id); }
@@ -160,6 +167,7 @@ async function makeClient(clientId, user) {
 // ================= 自動検証 =================
 const logEl = document.getElementById('log');
 let passCount = 0, failCount = 0;
+const clientErrors = [];
 function log(msg, cls) {
   const line = document.createElement('div');
   if (cls) line.className = cls;
@@ -298,9 +306,112 @@ async function run() {
   document.title = 'DONE ' + summary;
 }
 
+
+// ================= ミニゲーム全種検証 =================
+async function runMinigameSuite() {
+  passCount = 0; failCount = 0; clientErrors.length = 0;
+  logEl.innerHTML = ''; document.getElementById('clients').innerHTML = '';
+  rooms.clear(); framesByClient.clear(); clientRoom.clear();
+  document.getElementById('summary').textContent = '実行中...';
+  log('ミニゲーム全9種を順に検証します（A/B参加、C未投票=観戦）', 'info');
+
+  const A = await makeClient('A', { name: 'Alice', user_id: 1001, portrait: '' });
+  const B = await makeClient('B', { name: 'Bob', user_id: 1002, portrait: '' });
+  const C = await makeClient('C', { name: 'Carol', user_id: 1003, portrait: '' });
+  await waitFor('Aロビー表示', () => D(A).getElementById('screen-room').classList.contains('active'));
+  D(A).getElementById('btn-create-public').click();
+  await waitFor('Aルーム作成', () => W(A).GameState && W(A).GameState.currentRoomId);
+  const roomId = W(A).GameState.currentRoomId;
+  await joinViaUi(B, roomId);
+  await joinViaUi(C, roomId);
+  await waitFor('全員ゲーム起動', () => ready(A) && ready(B) && ready(C), 60000);
+  await waitFor('相互認識', () => W(A).MultiplayerManager.otherPlayers['1002'] &&
+    W(B).MultiplayerManager.otherPlayers['1001'] && W(C).MultiplayerManager.otherPlayers['1001']);
+
+  const pluginOf = (f, id) => W(f).MinigamePlugins && W(f).MinigamePlugins[id];
+  const specific = {
+    survival: (a, b) => Object.keys(a.blocks || {}).length > 0 &&
+      Object.keys(a.blocks).length === Object.keys(b.blocks).length,
+    coin_rush: (a, b) => Object.keys(a.coins || {}).length > 0 &&
+      Object.keys(a.coins).length === Object.keys(b.coins).length,
+    bom_battle: (a, b) => a.hp === 3 && b.hp === 3,
+    paint_battle: (a, b) => a.cells.length > 0 && a.cells.length === b.cells.length &&
+      a.myColorIndex >= 0 && b.myColorIndex >= 0 && a.myColorIndex !== b.myColorIndex,
+    hot_zone: (a, b) => a.zonePositions.length > 0 &&
+      a.zonePositions.length === b.zonePositions.length && a.currentZoneIndex >= 0,
+    dead_zone: (a, b) => a.zoneSchedules.length > 0 && b.zoneSchedules.length > 0,
+    crown_chase: (a, b) => !!a.crownState && a.crownState === b.crownState &&
+      Math.abs(a.crownPos.x - b.crownPos.x) < 0.01 && Math.abs(a.crownPos.z - b.crownPos.z) < 0.01,
+    fly_high: (a, b) => isFinite(a.myScore) && isFinite(b.myScore),
+    point_race: (a, b) => a.checkpointSequence.length > 0 &&
+      a.checkpointSequence.length === b.checkpointSequence.length
+  };
+
+  for (const game of W(A).MinigameList) {
+    const id = game.id;
+    log('--- ' + game.title + ' (' + id + ') ---', 'info');
+    const errBefore = clientErrors.length;
+    W(A).MinigameManager.proposeGame(game);
+    const proposed = await waitFor(id + ' 申請が届く', () =>
+      W(B).MinigameManager.state === 'PROPOSING' && W(C).MinigameManager.state === 'PROPOSING', 20000);
+    if (!proposed) continue;
+    W(B).MinigameManager.sendMyVote(true);
+    await sleep(700);
+    [A, B, C].forEach(f => { try { W(f).MinigameManager.endProposingAndPrepare(); } catch (e) {} });
+    await sleep(300);
+    // カウントダウン待ち時間を短縮（開始時刻を現在に寄せる）
+    [A, B, C].forEach(f => { W(f).MinigameManager.targetStartTime = Date.now() + 100; });
+    const started = await waitFor(id + ' プレイ開始', () =>
+      W(A).MinigameManager.state === 'PLAYING' && W(B).MinigameManager.state === 'PLAYING' &&
+      pluginOf(A, id) && pluginOf(A, id).isPlaying && pluginOf(B, id) && pluginOf(B, id).isPlaying, 30000);
+    check(id + ': 参加者2人がプレイ開始', started);
+    if (!started) continue;
+    await sleep(2500); // 生成・同期が落ち着くまで
+    check(id + ': 未投票者Cは観戦', W(C).isSpectatorMode === true);
+    let specOk = false;
+    try { specOk = !!specific[id](pluginOf(A, id), pluginOf(B, id)); } catch (e) { log(id + ' 固有チェック例外: ' + e.message, 'fail'); }
+    check(id + ': 固有状態がA/Bで一致', specOk);
+    if (id === 'paint_battle') {
+      const pa = pluginOf(A, id);
+      log('ペイント診断: cells=' + pa.cells.length +
+        ' vertices=' + pa.paintMesh.geometry.attributes.position.count +
+        ' colorBytes=' + pa.paintMesh.geometry.attributes.color.array.byteLength, 'info');
+      // Aが10マス塗ってBへ同期されるか
+      const ids = pa.cells.slice(0, 10).map(c => c.id);
+      ids.forEach(cid => { pa.cells[cid].owner = '1001'; pa.paintBuffer.push(cid); });
+      pa.flushPaintBuffer();
+      await waitFor('ペイント同期', () => pluginOf(B, id).cells[ids[0]].owner === '1001', 10000);
+      check('paint_battle: 塗りが相手に同期される', pluginOf(B, id).cells[ids[0]].owner === '1001');
+    }
+    // 時間切れを再現して終了させる
+    [A, B, C].forEach(f => { const pl = pluginOf(f, id); if (pl) pl.remainTime = 0.05; });
+    const ended = await waitFor(id + ' リザルト表示', () =>
+      W(A).MinigameManager.state === 'RESULT' && W(B).MinigameManager.state === 'RESULT', 30000);
+    check(id + ': 時間切れでリザルトへ', ended);
+    const rd = W(A).MinigameManager.resultData || [];
+    check(id + ': 結果にA/Bが入りCは入らない',
+      rd.some(d => String(d.id) === '1001') && rd.some(d => String(d.id) === '1002') &&
+      !rd.some(d => String(d.id) === '1003'));
+    check(id + ': 終了後に観戦が解除される', W(C).isSpectatorMode !== true);
+    check(id + ': プラグインが停止している', pluginOf(A, id).isPlaying === false);
+    check(id + ': クライアントエラーなし', clientErrors.length === errBefore);
+    // リザルト後のIDLE化待ちを短縮して次へ
+    [A, B, C].forEach(f => { if (W(f).MinigameManager.state === 'RESULT') W(f).MinigameManager.state = 'IDLE'; });
+    await sleep(800);
+  }
+
+  const summary = '結果: PASS ' + passCount + ' / FAIL ' + failCount;
+  log(summary, failCount === 0 ? 'pass' : 'fail');
+  document.getElementById('summary').textContent = summary;
+  document.title = 'DONE ' + summary;
+}
+
 document.getElementById('run').addEventListener('click', () => run().catch(e => log('ERROR: ' + e.message, 'fail')));
-if (new URLSearchParams(location.search).get('autorun') === '1') {
-  run().catch(e => log('ERROR: ' + e.message, 'fail'));
+document.getElementById('run-mg').addEventListener('click', () => runMinigameSuite().catch(e => log('ERROR: ' + e.message, 'fail')));
+const params = new URLSearchParams(location.search);
+if (params.get('autorun') === '1') {
+  const fn = params.get('suite') === 'minigames' ? runMinigameSuite : run;
+  fn().catch(e => log('ERROR: ' + e.message, 'fail'));
 }
 </script>
 </body>
