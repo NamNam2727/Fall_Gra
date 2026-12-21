@@ -151,14 +151,16 @@ window.MapGenerator = {
         const colorEven2 = new THREE.Color(0x388E3C);
 
         const addFace = (v0, v1, v2, color) => {
-            vertices.push(...v0, ...v1, ...v2);
             const vec1 = [v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]];
             const vec2 = [v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]];
             const nx = vec1[1]*vec2[2] - vec1[2]*vec2[1];
             const ny = vec1[2]*vec2[0] - vec1[0]*vec2[2];
             const nz = vec1[0]*vec2[1] - vec1[1]*vec2[0];
             const len = Math.sqrt(nx*nx + ny*ny + nz*nz);
-            if (len === 0) return; // 退化した面で法線が NaN になるのを防ぐ
+            // 退化した面は頂点ごと捨てる（頂点だけ残すと属性数がずれて
+            // メッシュ全体が描画されなくなる。立体駐車場で実際に発生した）
+            if (len === 0) return;
+            vertices.push(...v0, ...v1, ...v2);
             const n = [nx/len, ny/len, nz/len];
             normals.push(...n, ...n, ...n);
             colors.push(color.r, color.g, color.b, color.r, color.g, color.b, color.r, color.g, color.b);
