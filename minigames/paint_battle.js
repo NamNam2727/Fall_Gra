@@ -90,7 +90,7 @@ window.MinigamePlugins['paint_battle'] = {
         // 色のネゴシエーション開始
         this.claimColor();
 
-        // 64分割の床メッシュを生成
+        // 塗り用メッシュとテクスチャを生成（1ブロック64マス）
         this.createPaintMesh(); 
         
         // 準備期間(カウントダウン中)からアイテムを爆弾化しておく
@@ -271,11 +271,21 @@ window.MinigamePlugins['paint_battle'] = {
     },
 
     // ==========================================
-    // 2. メッシュ生成と塗布システム (すり抜け解消・上面64分割)
+    // 2. メッシュ生成と塗布システム (上面はテクスチャで64マス表現)
     // ==========================================
+    // ★軽量化: 1ブロック8x8=64マスでも地形メッシュは上面1枚/レイヤーのままにし、
+    // 塗りは小さなキャンバステクスチャ（レイヤーごとに8x8タイル）で表現する。
+    // 旧方式はマスごとに頂点を持ち、塗るたび色バッファ全体（駐車場で約5MB）を
+    // GPUへ再転送していたためフリーズしていた。テクスチャは約300KBで済む。
+    PAINT_DIVS: 8,
+    _paintCanvas: null,
+    _paintCtx: null,
+    _paintTexture: null,
+    _paintTexDirty: false,
+
     createPaintMesh: function() {
         if (!window.MapGenerator || typeof scene === 'undefined') return;
-        
+
         scene.children.forEach(child => {
             if (child.userData && child.userData.isTerrain && child !== this.paintMesh) {
                 child.visible = false;
@@ -284,18 +294,43 @@ window.MinigamePlugins['paint_battle'] = {
 
         const { parsedMap, mapW, mapD } = window.MapGenerator.parseMap();
         const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
-        
+        const divs = this.PAINT_DIVS;
+
+        // レイヤー総数を数えてテクスチャアトラスの大きさを決める
+        let layerCount = 0;
+        for (let x = 0; x < mapW; x++) for (let z = 0; z < mapD; z++) {
+            const layers = parsedMap[x][z];
+            if (layers) for (const l of layers) if (l.val !== 0) layerCount++;
+        }
+        const tilesX = Math.max(1, Math.ceil(Math.sqrt(layerCount)));
+        const tilesY = Math.max(1, Math.ceil(layerCount / tilesX));
+        const texW = tilesX * divs;
+        const texH = tilesY * divs + 1; // 最下行は側面用の白テクセル
+        const canvas = document.createElement('canvas');
+        canvas.width = texW; canvas.height = texH;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, texH - 1, texW, 1);
+        this._paintCanvas = canvas;
+        this._paintCtx = ctx;
+        this._paintTexDirty = false;
+        const whiteU = 0.5 / texW;
+        const whiteV = 1 - (texH - 0.5) / texH; // flipY 前提
+
         const vertices = [];
         const normals = [];
         const colors = [];
+        const uvs = [];
         let cellId = 0;
-        
-        const colorOdd = new THREE.Color(0x81C784); 
+        let tileIndex = 0;
+
+        const colorOdd = new THREE.Color(0x81C784);
         const colorEven1 = new THREE.Color(0x4CAF50);
         const colorEven2 = new THREE.Color(0x388E3C);
+        const white = new THREE.Color(0xffffff);
 
-        const addFace = (v0, v1, v2, col) => {
-            vertices.push(...v0, ...v1, ...v2);
+        const addFace = (v0, v1, v2, col, uv0, uv1, uv2) => {
+            vertices.push(v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2]);
             const vec1 = [v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]];
             const vec2 = [v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]];
             const nx = vec1[1]*vec2[2] - vec1[2]*vec2[1];
@@ -303,74 +338,84 @@ window.MinigamePlugins['paint_battle'] = {
             const nz = vec1[0]*vec2[1] - vec1[1]*vec2[0];
             const len = Math.sqrt(nx*nx + ny*ny + nz*nz);
             const n = len > 0 ? [nx/len, ny/len, nz/len] : [0, 1, 0];
-            normals.push(...n, ...n, ...n);
+            normals.push(n[0], n[1], n[2], n[0], n[1], n[2], n[0], n[1], n[2]);
             colors.push(col.r, col.g, col.b, col.r, col.g, col.b, col.r, col.g, col.b);
+            const a = uv0 || [whiteU, whiteV], b = uv1 || [whiteU, whiteV], c = uv2 || [whiteU, whiteV];
+            uvs.push(a[0], a[1], b[0], b[1], c[0], c[1]);
         };
-        const addQuad = (v0, v1, v2, v3, col) => {
-            addFace(v0, v1, v2, col);
-            addFace(v0, v2, v3, col);
+        const addQuad = (v0, v1, v2, v3, col, quadUvs) => {
+            if (quadUvs) {
+                addFace(v0, v1, v2, col, quadUvs[0], quadUvs[1], quadUvs[2]);
+                addFace(v0, v2, v3, col, quadUvs[0], quadUvs[2], quadUvs[3]);
+            } else {
+                addFace(v0, v1, v2, col);
+                addFace(v0, v2, v3, col);
+            }
         };
 
         for (let x = 0; x < mapW; x++) {
             for (let z = 0; z < mapD; z++) {
                 let layers = parsedMap[x][z];
                 if (!layers || layers.length === 0) continue;
-                
+
                 const gridKey = `${x}_${z}`;
                 this.gridMap[gridKey] = [];
-                
+
                 let isChecker = (x + z) % 2 === 0;
-                let divs = 4; 
-                let step = 1.0 / divs;
-                
                 let baseX = (x - mapW / 2 + 0.5) * bs;
                 let baseZ = (z - mapD / 2 + 0.5) * bs;
                 let stepSize = bs / divs;
-                
+
                 layers.forEach(l => {
                     if (l.val === 0) return;
-                    
+
                     let defaultColor = l.isOdd ? colorOdd : (isChecker ? colorEven1 : colorEven2);
                     let yB = l.bottom * bs;
                     let yT = l.top * bs;
-                    
+
                     let c_pXpZ = yT, c_mXpZ = yT, c_pXmZ = yT, c_mXmZ = yT;
 
                     if (l.isOdd) {
                         let corners = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, l.top);
-                        c_pXpZ = corners.pXpZ * bs; 
-                        c_mXpZ = corners.mXpZ * bs; 
-                        c_pXmZ = corners.pXmZ * bs; 
-                        c_mXmZ = corners.mXmZ * bs; 
+                        c_pXpZ = corners.pXpZ * bs;
+                        c_mXpZ = corners.mXpZ * bs;
+                        c_pXmZ = corners.pXmZ * bs;
+                        c_mXmZ = corners.mXmZ * bs;
                     }
-                    
+
+                    // このレイヤーのテクスチャタイルを初期色で塗る
+                    const tileX = (tileIndex % tilesX) * divs;
+                    const tileY = Math.floor(tileIndex / tilesX) * divs;
+                    tileIndex++;
+                    ctx.fillStyle = '#' + defaultColor.getHexString();
+                    ctx.fillRect(tileX, tileY, divs, divs);
+
+                    const px_m = baseX - bs/2, px_p = baseX + bs/2;
+                    const pz_m = baseZ - bs/2, pz_p = baseZ + bs/2;
+
+                    const v_mXmZ = [px_m, c_mXmZ, pz_m];
+                    const v_pXmZ = [px_p, c_pXmZ, pz_m];
+                    const v_pXpZ = [px_p, c_pXpZ, pz_p];
+                    const v_mXpZ = [px_m, c_mXpZ, pz_p];
+
+                    // 上面は1枚のクアッド。UVでタイル全体を貼る（flipY前提でvを反転）
+                    const u0 = tileX / texW, u1 = (tileX + divs) / texW;
+                    const vTop = 1 - tileY / texH, vBottom = 1 - (tileY + divs) / texH;
+                    addQuad(v_mXmZ, v_mXpZ, v_pXpZ, v_pXmZ, white,
+                        [[u0, vTop], [u0, vBottom], [u1, vBottom], [u1, vTop]]);
+
+                    // マス情報（判定・スコア・同期用。ジオメトリは持たない）
                     for (let ix = 0; ix < divs; ix++) {
                         for (let iz = 0; iz < divs; iz++) {
-                            let tx0 = ix / divs; let tz0 = iz / divs;
-                            let tx1 = (ix+1)/divs; let tz1 = (iz+1)/divs;
-                            
+                            const tx0 = ix / divs, tz0 = iz / divs;
                             const calcH = (tx, tz) => c_mXmZ * (1-tx)*(1-tz) + c_pXmZ * tx*(1-tz) + c_mXpZ * (1-tx)*tz + c_pXpZ * tx*tz;
-                            
-                            let h00 = calcH(tx0, tz0); let h10 = calcH(tx1, tz0);
-                            let h01 = calcH(tx0, tz1); let h11 = calcH(tx1, tz1);
-                            
-                            let px0 = baseX - bs/2 + ix*stepSize; let pz0 = baseZ - bs/2 + iz*stepSize;
-                            let px1 = px0 + stepSize;             let pz1 = pz0 + stepSize;
-                            
-                            let v00 = [px0, h00, pz0];
-                            let v10 = [px1, h10, pz0];
-                            let v01 = [px0, h01, pz1];
-                            let v11 = [px1, h11, pz1];
-                            
-                            let vIdxStart = vertices.length / 3;
-                            addQuad(v00, v01, v11, v10, defaultColor);
-                            
-                            let cx = px0 + stepSize/2; let cz = pz0 + stepSize/2;
-                            
-                            let cell = {
+                            const cell = {
                                 id: cellId++,
-                                cx: cx, cz: cz, yInfo: h00, 
-                                vIdx: vIdxStart,
+                                cx: px_m + (ix + 0.5) * stepSize,
+                                cz: pz_m + (iz + 0.5) * stepSize,
+                                yInfo: calcH(tx0, tz0),
+                                texX: tileX + ix,
+                                texY: tileY + iz,
                                 defaultColorHex: defaultColor.getHex(),
                                 owner: null
                             };
@@ -379,18 +424,10 @@ window.MinigamePlugins['paint_battle'] = {
                         }
                     }
 
-                    let px_m = baseX - bs/2; let px_p = baseX + bs/2;
-                    let pz_m = baseZ - bs/2; let pz_p = baseZ + bs/2;
-
                     const b_mXmZ = [px_m, yB, pz_m];
                     const b_pXmZ = [px_p, yB, pz_m];
                     const b_pXpZ = [px_p, yB, pz_p];
                     const b_mXpZ = [px_m, yB, pz_p];
-                    
-                    const v_mXmZ = [px_m, c_mXmZ, pz_m];
-                    const v_pXmZ = [px_p, c_pXmZ, pz_m];
-                    const v_pXpZ = [px_p, c_pXpZ, pz_p];
-                    const v_mXpZ = [px_m, c_mXpZ, pz_p];
 
                     addQuad(b_mXmZ, b_pXmZ, b_pXpZ, b_mXpZ, defaultColor);
 
@@ -404,50 +441,56 @@ window.MinigamePlugins['paint_battle'] = {
                         return false;
                     };
 
-                    if (!checkHidden(x, z+1, c_mXpZ, c_pXpZ)) addQuad(b_pXpZ, v_pXpZ, v_mXpZ, b_mXpZ, defaultColor); 
-                    if (!checkHidden(x, z-1, c_mXmZ, c_pXmZ)) addQuad(b_mXmZ, v_mXmZ, v_pXmZ, b_pXmZ, defaultColor); 
-                    if (!checkHidden(x+1, z, c_pXmZ, c_pXpZ)) addQuad(b_pXmZ, v_pXmZ, v_pXpZ, b_pXpZ, defaultColor); 
-                    if (!checkHidden(x-1, z, c_mXmZ, c_mXpZ)) addQuad(b_mXpZ, v_mXpZ, v_mXmZ, b_mXmZ, defaultColor); 
+                    if (!checkHidden(x, z+1, c_mXpZ, c_pXpZ)) addQuad(b_pXpZ, v_pXpZ, v_mXpZ, b_mXpZ, defaultColor);
+                    if (!checkHidden(x, z-1, c_mXmZ, c_pXmZ)) addQuad(b_mXmZ, v_mXmZ, v_pXmZ, b_pXmZ, defaultColor);
+                    if (!checkHidden(x+1, z, c_pXmZ, c_pXpZ)) addQuad(b_pXmZ, v_pXmZ, v_pXpZ, b_pXpZ, defaultColor);
+                    if (!checkHidden(x-1, z, c_mXmZ, c_mXpZ)) addQuad(b_mXpZ, v_mXpZ, v_mXmZ, b_mXmZ, defaultColor);
                 });
             }
         }
-        
+
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
         geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
         geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-        
-        const mat = new THREE.MeshStandardMaterial({ 
+        geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        this._paintTexture = tex;
+
+        // 標準マテリアルより軽いランバート。影は受けるだけにして投射を切る
+        const mat = new THREE.MeshLambertMaterial({
             vertexColors: true,
-            roughness: 0.8
+            map: tex
         });
-        
+
         this.paintMesh = new THREE.Mesh(geo, mat);
         this.paintMesh.receiveShadow = true;
-        this.paintMesh.castShadow = true;
-        this.paintMesh.userData.isTerrain = true; 
-        
+        this.paintMesh.castShadow = false;
+        this.paintMesh.userData.isTerrain = true;
+
         scene.add(this.paintMesh);
     },
 
     updateCellColor: function(cell, ownerId) {
-        let colorHex = new THREE.Color(cell.defaultColorHex);
+        if (!this._paintCtx) return;
+        let hex = cell.defaultColorHex;
         if (this.playerColors[ownerId]) {
-            colorHex.setHex(this.COLORS[this.playerColors[ownerId].idx].hex);
+            hex = this.COLORS[this.playerColors[ownerId].idx].hex;
         }
-        
-        let colorsArray = this.paintMesh.geometry.attributes.color.array;
-        let startIdx = cell.vIdx * 3; 
-        
-        let r = colorHex.r;
-        let g = colorHex.g;
-        let b = colorHex.b;
-        
-        for (let i = 0; i < 6; i++) {
-            let idx = startIdx + i * 3;
-            colorsArray[idx]     = r;
-            colorsArray[idx + 1] = g;
-            colorsArray[idx + 2] = b;
+        this._paintCtx.fillStyle = '#' + hex.toString(16).padStart(6, '0');
+        this._paintCtx.fillRect(cell.texX, cell.texY, 1, 1);
+        this._paintTexDirty = true;
+    },
+
+    // 塗りテクスチャのGPU転送はフレームに1回だけまとめる
+    flushPaintTexture: function() {
+        if (this._paintTexDirty && this._paintTexture) {
+            this._paintTexture.needsUpdate = true;
+            this._paintTexDirty = false;
         }
     },
 
@@ -618,7 +661,7 @@ window.MinigamePlugins['paint_battle'] = {
             }
 
             if (paintedCount > 0) {
-                self.paintMesh.geometry.attributes.color.needsUpdate = true;
+                self.flushPaintTexture();
                 self.updateScoreUI();
                 self.syncMyScoreToManager(); 
             }
@@ -640,6 +683,8 @@ window.MinigamePlugins['paint_battle'] = {
             this.isPrepared = true;
             this.createUI();
         }
+
+        this.flushPaintTexture();
 
         if (!this.isPlaying) return;
 
@@ -779,7 +824,7 @@ window.MinigamePlugins['paint_battle'] = {
         }
 
         if (paintedCount > 0) {
-            this.paintMesh.geometry.attributes.color.needsUpdate = true;
+            this.flushPaintTexture();
             this.myScore += paintedCount;
             this.updateScoreUI();
             this.syncMyScoreToManager(); 
@@ -901,7 +946,7 @@ window.MinigamePlugins['paint_battle'] = {
                 this.updateScoreUI();
                 this.syncMyScoreToManager(); // まとめて1回だけ
             }
-            if (updated && this.paintMesh) this.paintMesh.geometry.attributes.color.needsUpdate = true;
+            if (updated && this.paintMesh) this.flushPaintTexture();
         } else if (data.action === 'place_colored_bomb') {
             data = Object.assign({}, data, { ownerId: String(data.ownerId) });
             const mgr2 = window.MinigameManager;
@@ -984,6 +1029,10 @@ window.MinigamePlugins['paint_battle'] = {
             scene.remove(this.paintMesh);
             this.paintMesh.geometry.dispose();
             this.paintMesh.material.dispose();
+            if (this._paintTexture) { this._paintTexture.dispose(); this._paintTexture = null; }
+            this._paintCanvas = null;
+            this._paintCtx = null;
+            this._paintTexDirty = false;
             this.paintMesh = null;
         }
 

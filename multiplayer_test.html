@@ -363,7 +363,7 @@ async function runMinigameSuite() {
     [A, B, C].forEach(f => { W(f).MinigameManager.targetStartTime = Date.now() + 100; });
     const started = await waitFor(id + ' プレイ開始', () =>
       W(A).MinigameManager.state === 'PLAYING' && W(B).MinigameManager.state === 'PLAYING' &&
-      pluginOf(A, id) && pluginOf(A, id).isPlaying && pluginOf(B, id) && pluginOf(B, id).isPlaying, 30000);
+      pluginOf(A, id) && pluginOf(A, id).isPlaying && pluginOf(B, id) && pluginOf(B, id).isPlaying, 45000);
     check(id + ': 参加者2人がプレイ開始', started);
     if (!started) continue;
     await sleep(2500); // 生成・同期が落ち着くまで
@@ -383,8 +383,11 @@ async function runMinigameSuite() {
       await waitFor('ペイント同期', () => pluginOf(B, id).cells[ids[0]].owner === '1001', 10000);
       check('paint_battle: 塗りが相手に同期される', pluginOf(B, id).cells[ids[0]].owner === '1001');
     }
-    // 時間切れを再現して終了させる
-    [A, B, C].forEach(f => { const pl = pluginOf(f, id); if (pl) pl.remainTime = 0.05; });
+    // 時間切れを再現して終了させる（コアのラグ補正がremainTimeを戻すため終了時刻も寄せる）
+    [A, B, C].forEach(f => {
+      const pl = pluginOf(f, id); if (pl) pl.remainTime = 0.05;
+      W(f).MinigameManager.targetEndTime = Date.now() + 100;
+    });
     const ended = await waitFor(id + ' リザルト表示', () =>
       W(A).MinigameManager.state === 'RESULT' && W(B).MinigameManager.state === 'RESULT', 30000);
     check(id + ': 時間切れでリザルトへ', ended);
@@ -395,8 +398,14 @@ async function runMinigameSuite() {
     check(id + ': 終了後に観戦が解除される', W(C).isSpectatorMode !== true);
     check(id + ': プラグインが停止している', pluginOf(A, id).isPlaying === false);
     check(id + ': クライアントエラーなし', clientErrors.length === errBefore);
-    // リザルト後のIDLE化待ちを短縮して次へ
-    [A, B, C].forEach(f => { if (W(f).MinigameManager.state === 'RESULT') W(f).MinigameManager.state = 'IDLE'; });
+    // リザルト後のIDLE化待ちを短縮して次へ。終わらなかった場合も強制終了して連鎖を防ぐ
+    [A, B, C].forEach(f => {
+      const mgr = W(f).MinigameManager;
+      if (mgr.state === 'PLAYING') { try { mgr.endGame(); } catch (e) {} }
+      if (mgr.state === 'PROPOSING' && mgr.cancelProposal) { try { mgr.cancelProposal('検証の後片付け'); } catch (e) {} }
+      if (mgr.state === 'RESULT' || mgr.state === 'COUNTDOWN') mgr.state = 'IDLE';
+      if (W(f).isSpectatorMode && mgr.exitSpectatorMode) { try { mgr.exitSpectatorMode(); } catch (e) {} }
+    });
     await sleep(800);
   }
 

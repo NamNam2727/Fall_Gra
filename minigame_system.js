@@ -384,6 +384,9 @@ Object.assign(window.MinigameManager, {
     },
 
     proposeGame: function(game) {
+        // プレイ中・申請中など待機中以外からの申請は受け付けない
+        // （通常はボタンがリタイア表示になるが、関数側でも防ぐ）
+        if (this.state !== 'IDLE') return;
         const time = this.getToggleValue('mg-toggle-time');
         const items = this.getToggleValue('mg-toggle-item');
         const pos = this.getToggleValue('mg-toggle-pos');
