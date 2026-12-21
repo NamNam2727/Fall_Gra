@@ -358,7 +358,11 @@ async function runMinigameSuite() {
       W(B).MinigameManager.state === 'PROPOSING' && W(C).MinigameManager.state === 'PROPOSING', 20000);
     if (!proposed) continue;
     W(B).MinigameManager.sendMyVote(true);
-    await sleep(700);
+    // Bの投票がA/Cに届くまで待ってから受付終了を再現する
+    await waitFor(id + ' B投票の伝播', () =>
+      W(A).MinigameManager.currentProposal && W(A).MinigameManager.currentProposal.votes['1002'] === true &&
+      W(C).MinigameManager.currentProposal && W(C).MinigameManager.currentProposal.votes['1002'] === true, 15000);
+    await sleep(300);
     [A, B, C].forEach(f => { try { W(f).MinigameManager.endProposingAndPrepare(); } catch (e) {} });
     await sleep(300);
     // カウントダウン待ち時間を短縮（開始時刻を現在に寄せる）
