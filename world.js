@@ -11,50 +11,6 @@
 
 window.MapGenerator = {
     rawMapData: [],
-    mapColors: {},
-    mapProps: [],
-
-    // マップデータは従来の配列形式と、{grid, colors, props} 形式の両対応。
-    // rawMapData には常に grid（数字列の2次元配列）を入れる。
-    setMapData: function(data) {
-        if (Array.isArray(data)) {
-            this.rawMapData = data;
-            this.mapColors = {};
-            this.mapProps = [];
-        } else if (data && Array.isArray(data.grid)) {
-            this.rawMapData = data.grid;
-            this.mapColors = Object.assign({}, data.colors || {});
-            // 矩形の色指定をセル単位へ展開する
-            if (Array.isArray(data.colorRects)) {
-                for (const r of data.colorRects) {
-                    for (let x = r.x0; x <= r.x1; x++) {
-                        for (let z = r.z0; z <= r.z1; z++) {
-                            this.mapColors[x + '_' + z + '_' + r.bottom] = r.color;
-                        }
-                    }
-                }
-            }
-            this.mapProps = Array.isArray(data.props) ? data.props : [];
-        } else {
-            this.rawMapData = [];
-            this.mapColors = {};
-            this.mapProps = [];
-        }
-        // 色指定をセルごとに引ける形へ索引化する
-        this._colorsByCell = {};
-        for (const key in this.mapColors) {
-            const parts = key.split('_');
-            const cellKey = parts[0] + '_' + parts[1];
-            if (!this._colorsByCell[cellKey]) this._colorsByCell[cellKey] = [];
-            this._colorsByCell[cellKey].push({ bottom: Number(parts[2]), color: this.mapColors[key] });
-        }
-    },
-
-    dimensionsOf: function(data) {
-        const grid = Array.isArray(data) ? data : (data && Array.isArray(data.grid) ? data.grid : null);
-        if (!grid || grid.length === 0 || !Array.isArray(grid[0])) return null;
-        return { mapW: grid.length, mapD: grid[0].length };
-    },
 
     parseMap: function() {
         // マップ未設定のまま呼ばれても例外で呼び出し側のループを止めない
@@ -80,25 +36,12 @@ window.MapGenerator = {
                     let height = val * 0.5; 
                     
                     if (isSolid && val > 0) {
-                        const layer = {
+                        layers.push({
                             bottom: currentY,
                             top: currentY + height,
                             val: val,
                             isOdd: val % 2 !== 0
-                        };
-                        // 色指定は「その高さ以上の区間」に効く。底が一番近い指定を採用する
-                        const cellColors = this._colorsByCell && this._colorsByCell[x + '_' + z];
-                        if (cellColors) {
-                            const bottomHalf = Math.round(currentY * 2);
-                            let bestBottom = -1;
-                            for (const entry of cellColors) {
-                                if (entry.bottom <= bottomHalf && entry.bottom > bestBottom) {
-                                    bestBottom = entry.bottom;
-                                    layer.color = entry.color;
-                                }
-                            }
-                        }
-                        layers.push(layer);
+                        });
                     }
                     currentY += height;
                     isSolid = !isSolid;
@@ -196,37 +139,6 @@ window.MapGenerator = {
         return { pXpZ: c_pXpZ, mXpZ: c_mXpZ, pXmZ: c_pXmZ, mXmZ: c_mXmZ, center: myTop };
     },
 
-    // 小物（見た目のみ・当たり判定なし）のグループを作る
-    createPropsGroup: function() {
-        const group = new THREE.Group();
-        group.userData.isMapProps = true;
-        if (!Array.isArray(this.mapProps) || this.mapProps.length === 0) return group;
-        const mapW = this.rawMapData.length;
-        const mapD = this.rawMapData[0] ? this.rawMapData[0].length : 0;
-        const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
-        for (const prop of this.mapProps) {
-            const s = (prop.scale || 1) * bs;
-            let geo = null;
-            if (prop.type === 'box') geo = new THREE.BoxGeometry(s, s, s);
-            else if (prop.type === 'cylinder') geo = new THREE.CylinderGeometry(s * 0.35, s * 0.35, s, 12);
-            else if (prop.type === 'cone') geo = new THREE.ConeGeometry(s * 0.5, s, 12);
-            else if (prop.type === 'sphere') geo = new THREE.SphereGeometry(s * 0.4, 16, 12);
-            else continue;
-            const mat = new THREE.MeshStandardMaterial({ color: prop.color !== undefined ? prop.color : 0xffffff, roughness: 0.7 });
-            const mesh = new THREE.Mesh(geo, mat);
-            mesh.position.set(
-                (prop.x - mapW / 2 + 0.5) * bs,
-                (prop.y || 0) * bs * 0.5 + s / 2,
-                (prop.z - mapD / 2 + 0.5) * bs
-            );
-            if (prop.rotY) mesh.rotation.y = prop.rotY;
-            mesh.castShadow = true;
-            mesh.raycast = function() {}; // 当たり判定・レイキャスト対象外
-            group.add(mesh);
-        }
-        return group;
-    },
-
     createMesh: function() {
         const { parsedMap, mapW, mapD } = this.parseMap();
         
@@ -267,9 +179,7 @@ window.MapGenerator = {
                 let isChecker = (x + z) % 2 === 0;
 
                 for (let l of layers) {
-                    let col = (l.color !== undefined)
-                        ? new THREE.Color(l.color)
-                        : (l.isOdd ? colorOdd : (isChecker ? colorEven1 : colorEven2));
+                    let col = l.isOdd ? colorOdd : (isChecker ? colorEven1 : colorEven2);
                     let yB = l.bottom;
                     let yT = l.top;
                     
@@ -629,14 +539,6 @@ window.MapManager = {
     },
 
     disposePreviewMesh: function() {
-        if (this.preview && this.preview.props) {
-            this.preview.scene.remove(this.preview.props);
-            this.preview.props.traverse((o) => {
-                if (o.geometry) o.geometry.dispose();
-                if (o.material) o.material.dispose();
-            });
-            this.preview.props = null;
-        }
         if (!this.preview.mesh) return;
         if (this.preview.scene) this.preview.scene.remove(this.preview.mesh);
         if (this.preview.mesh.geometry) this.preview.mesh.geometry.dispose();
@@ -713,16 +615,14 @@ window.MapManager = {
         if (this.preview.requestedMapId && this.preview.requestedMapId !== mapId) return;
         this.disposePreviewMesh(); // 上書きで古いメッシュがリークしないように
 
-        const backupData = { grid: window.MapGenerator.rawMapData, colors: window.MapGenerator.mapColors, props: window.MapGenerator.mapProps };
-        window.MapGenerator.setMapData(window['MapData_' + mapId]);
+        const backupData = window.MapGenerator.rawMapData;
+        window.MapGenerator.rawMapData = window['MapData_' + mapId];
 
         this.preview.mesh = window.MapGenerator.createMesh();
-        this.preview.props = window.MapGenerator.createPropsGroup();
-        this.preview.scene.add(this.preview.props);
         this.preview.mesh.material.roughness = 1.0;
         
         this.preview.scene.add(this.preview.mesh);
-        window.MapGenerator.setMapData(backupData);
+        window.MapGenerator.rawMapData = backupData;
     },
 
     animatePreview: function() {
@@ -736,9 +636,10 @@ window.MapManager = {
 
         const mapDataInfo = window.MapList[this.listIndex];
         let mapW = 21, mapD = 21;
-        if (mapDataInfo && window['MapData_' + mapDataInfo.id] && window.MapGenerator) {
-            const dims = window.MapGenerator.dimensionsOf(window['MapData_' + mapDataInfo.id]);
-            if (dims) { mapW = dims.mapW; mapD = dims.mapD; }
+        if (mapDataInfo && window['MapData_' + mapDataInfo.id]) {
+            const mData = window['MapData_' + mapDataInfo.id];
+            mapW = mData.length;
+            mapD = mData[0].length;
         }
         
         const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
@@ -764,10 +665,9 @@ window.MapManager = {
             const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
             let mapW = 21, mapD = 21;
             
-            const dims = window.MapGenerator ? window.MapGenerator.dimensionsOf(window['MapData_' + mapId]) : null;
-            if (dims) {
-                mapW = dims.mapW;
-                mapD = dims.mapD;
+            if (window['MapData_' + mapId]) {
+                mapW = window['MapData_' + mapId].length;
+                mapD = window['MapData_' + mapId][0].length;
             } else if (window.MapGenerator && window.MapGenerator.rawMapData.length > 0) {
                 mapW = window.MapGenerator.rawMapData.length;
                 mapD = window.MapGenerator.rawMapData[0].length;
@@ -1190,18 +1090,9 @@ window.MapManager = {
         }
 
         if (window['MapData_' + mapId]) {
-            window.MapGenerator.setMapData(window['MapData_' + mapId]);
+            window.MapGenerator.rawMapData = window['MapData_' + mapId];
             window.mapMesh = window.MapGenerator.createMesh();
             scene.add(window.mapMesh);
-            if (window.mapProps) {
-                scene.remove(window.mapProps);
-                window.mapProps.traverse((o) => {
-                    if (o.geometry) o.geometry.dispose();
-                    if (o.material) o.material.dispose();
-                });
-            }
-            window.mapProps = window.MapGenerator.createPropsGroup();
-            scene.add(window.mapProps);
         }
 
         if (window.ItemSystem && typeof window.ItemSystem.clearAllItems === 'function') {
