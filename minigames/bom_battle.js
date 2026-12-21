@@ -23,15 +23,43 @@ window.MinigamePlugins['bom_battle'] = {
     originalPlaceFieldItem: null,
     remoteHPs: {}, // id -> { hp, sprite }
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Bom Battle] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.hp = this.maxHp;
         this.invincibleTimer = 0;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
+        this.remainTime = this.timeLimit * 60; // 開始前に満点化しないよう初期化
         this.remoteHPs = {};
+        this.remoteHpValues = {};
+        this.prevKbTimer = 0;
+        this._finishNotified = false;
+        this._retireScoreValue = null;
+        this._origMaxItems = null;
     },
 
     // ライフ数からハートの文字列を生成
@@ -46,8 +74,15 @@ window.MinigamePlugins['bom_battle'] = {
 
     // 順位ソート用のスコア（HP優先、同点なら長く生きた方が上）
     getScoreValue: function() {
-        const survivedSec = (this.timeLimit * 60) - this.remainTime;
-        return this.hp * 10000 + survivedSec;
+        if (this._isMyRetired() && this._retireScoreValue !== null) return this._retireScoreValue;
+        const limitSec = this.timeLimit * 60;
+        const survivedSec = Math.min(limitSec, Math.max(0, limitSec - this.remainTime));
+        return Math.max(0, this.hp) * 10000 + survivedSec;
+    },
+    getScoreString: function() { return this.getHeartsString(Math.max(0, this.hp)); },
+    getStatusString: function() {
+        if (this._isMyRetired()) return "リタイア";
+        return this.isPlaying ? "生存中" : "終了";
     },
 
     // 3,2,1のカウントダウンが開始された瞬間に1度だけ呼ばれる準備処理
@@ -57,7 +92,8 @@ window.MinigamePlugins['bom_battle'] = {
         if (window.ItemSystem) {
             window.ItemSystem.forceItemType = 'bomb'; 
             window.ItemSystem.isStackable = true;     
-            let baseItems = this.settings && this.settings.items ? parseInt(this.settings.items, 10) : 0; 
+            let baseItems = this.settings && this.settings.items ? parseInt(this.settings.items, 10) : 0;
+            if (this._origMaxItems === null) this._origMaxItems = window.ItemSystem.maxItems;
             window.ItemSystem.maxItems = baseItems + 3; // 指定数 + 3 個
 
             this.originalPlaceFieldItem = window.ItemSystem.placeFieldItem;
@@ -99,11 +135,11 @@ window.MinigamePlugins['bom_battle'] = {
             }.bind(window.ItemSystem);
 
             // ★ 提案者（ホスト役）のみが一気にアイテムを出現させる（二重生成防止）
-            const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
+            const myId = this._myId();
             let isProposer = true;
             if (window.MinigameManager && window.MinigameManager.currentProposal) {
                 const pid = window.MinigameManager.currentProposal.proposerId;
-                if (pid !== myId && pid !== 'host_123') isProposer = false;
+                if (String(pid) !== myId && String(pid) !== 'host_123') isProposer = false;
             }
             if (isProposer) {
                 let currentCount = Object.keys(window.ItemSystem.fieldItems).length;
@@ -117,16 +153,16 @@ window.MinigamePlugins['bom_battle'] = {
         // UI（自分のハート）を表示
         this.createUI();
         
-        // 初期状態のスコア同期を送信
-        const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
-        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+        // 初期状態のスコア同期を送信（観戦・不参加・リタイア済みは送らない）
+        const myId = this._myId();
+        if (this._canSyncScore() && window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
             window.MultiplayerManager.sendData({
                 type: 'mg_update_score',
                 userId: myId,
                 scoreValue: this.getScoreValue(),
                 scoreText: this.getHeartsString(this.hp),
                 statusText: "",
-                isRetired: false
+                isRetired: this._isMyRetired()
             });
             window.MultiplayerManager.sendData({
                 type: 'mg_plugin_sync',
@@ -139,6 +175,30 @@ window.MinigamePlugins['bom_battle'] = {
         console.log("[Bom Battle] Game Started!");
         this.isPlaying = true;
         this.remainTime = this.timeLimit * 60;
+    },
+
+    // 早期終了・時間切れの共通終了処理（他クライアントへも終了を伝播する）
+    finishBattle: function(reason, broadcast) {
+        if (this._finishNotified) return;
+        this._finishNotified = true;
+        const wasPlaying = this.isPlaying;
+        this.isPlaying = false;
+        if (broadcast && window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            window.MultiplayerManager.sendData({
+                type: 'mg_plugin_sync',
+                data: { action: 'bom_finish', reason: reason, userId: this._myId() }
+            });
+        }
+        if (window.MinigameManager && window.MinigameManager.resultData) {
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === this._myId());
+            if (myData && !myData.isRetired && this._isParticipant() && !window.isSpectatorMode) {
+                myData.scoreValue = this.getScoreValue();
+                myData.scoreText = this.getHeartsString(Math.max(0, this.hp));
+                myData.statusText = "生存クリア";
+            }
+            window.MinigameManager.endGame();
+        }
+        return wasPlaying;
     },
 
     update: function(delta) {
@@ -162,23 +222,8 @@ window.MinigamePlugins['bom_battle'] = {
                 });
             }
             if (aliveCount <= 1) {
-                this.remainTime = 0;
-                this.isPlaying = false;
-                
-                if (window.MinigameManager && window.MinigameManager.resultData) {
-                    const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
-                    const myData = window.MinigameManager.resultData.find(d => d.id === myId);
-                    if (myData && !myData.isRetired) {
-                        myData.scoreValue = this.getScoreValue();
-                        myData.scoreText = this.getHeartsString(this.hp);
-                        myData.statusText = "生存クリア";
-                    }
-
-                    window.MinigameManager.resultData.forEach(data => {
-                        if (!data.isRetired) data.statusText = "生存クリア"; 
-                    });
-                    window.MinigameManager.endGame();
-                }
+                // remainTime を 0 に潰す前にスコアを確定し、爆死側へも終了を伝える
+                this.finishBattle('last_survivor', true);
                 return;
             }
         }
@@ -186,22 +231,7 @@ window.MinigamePlugins['bom_battle'] = {
         // 時間切れによる終了判定
         if (this.remainTime <= 0) {
             this.remainTime = 0;
-            this.isPlaying = false;
-            
-            if (window.MinigameManager && window.MinigameManager.resultData) {
-                const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
-                const myData = window.MinigameManager.resultData.find(d => d.id === myId);
-                if (myData && !myData.isRetired) {
-                    myData.scoreValue = this.getScoreValue();
-                    myData.scoreText = this.getHeartsString(this.hp);
-                    myData.statusText = "生存クリア";
-                }
-
-                window.MinigameManager.resultData.forEach(data => {
-                    if (!data.isRetired) data.statusText = "生存クリア"; 
-                });
-                window.MinigameManager.endGame();
-            }
+            this.finishBattle('time_up', true);
             return;
         }
 
@@ -231,19 +261,23 @@ window.MinigamePlugins['bom_battle'] = {
             }
         }
 
-        // 爆風によるダメージ
-        if (!window.isSpectatorMode && this.invincibleTimer <= 0) {
+        // 爆風によるダメージ（立ち上がりのみ判定し、無敵明けの遅延被弾を防ぐ）
+        {
             let kb = null;
             if (window.ItemEffects && window.ItemEffects.knockback) kb = window.ItemEffects.knockback;
             else if (window.ItemSystem && window.ItemSystem.knockback) kb = window.ItemSystem.knockback;
-
-            if (kb && kb.timer > 0) {
+            const kbTimer = kb ? kb.timer : 0;
+            if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() &&
+                this.invincibleTimer <= 0 && kbTimer > 0 && this.prevKbTimer <= 0) {
                 this.takeDamage();
             }
+            this.prevKbTimer = kbTimer;
         }
     },
 
     takeDamage: function() {
+        if (!this.isPlaying || window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
+        if (this.hp <= 0) return;
         this.hp--;
         this.updateHPUI();
         
@@ -251,19 +285,21 @@ window.MinigamePlugins['bom_battle'] = {
             window.addLog(`<span style="color:#ff4444;">爆発に巻き込まれた！ 残りライフ: ${this.hp}</span>`, 'sys');
         }
 
-        const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
+        const myId = this._myId();
         if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
-            window.MultiplayerManager.sendData({
-                type: 'mg_update_score',
-                userId: myId,
-                scoreValue: this.getScoreValue(),
-                scoreText: this.getHeartsString(this.hp),
-                statusText: "",
-                isRetired: false
-            });
+            if (this.hp > 0 && this._canSyncScore()) {
+                window.MultiplayerManager.sendData({
+                    type: 'mg_update_score',
+                    userId: myId,
+                    scoreValue: this.getScoreValue(),
+                    scoreText: this.getHeartsString(this.hp),
+                    statusText: "",
+                    isRetired: this._isMyRetired()
+                });
+            }
             window.MultiplayerManager.sendData({
                 type: 'mg_plugin_sync',
-                data: { action: 'sync_hp', id: myId, hp: this.hp }
+                data: { action: 'sync_hp', id: myId, hp: Math.max(0, this.hp) }
             });
         }
 
@@ -275,28 +311,45 @@ window.MinigamePlugins['bom_battle'] = {
         }
     },
 
+    disposeHPSprite: function(id) {
+        const rhp = this.remoteHPs[id];
+        if (!rhp) return;
+        if (rhp.sprite) {
+            if (rhp.sprite.parent) rhp.sprite.parent.remove(rhp.sprite);
+            if (rhp.sprite.material) {
+                if (rhp.sprite.material.map) rhp.sprite.material.map.dispose();
+                rhp.sprite.material.dispose();
+            }
+        }
+        delete this.remoteHPs[id];
+    },
+
     updateRemoteHPs: function() {
         if (!window.MultiplayerManager) return;
         const others = window.MultiplayerManager.otherPlayers;
-        
+
+        // 退室したプレイヤーのスプライトを破棄する
+        for (let id in this.remoteHPs) {
+            if (!others[id]) {
+                this.disposeHPSprite(id);
+                delete this.remoteHpValues[id];
+            }
+        }
+
         for (let id in others) {
             let p = others[id];
             
             if (p.isSpectator || !p.mesh) {
-                if (this.remoteHPs[id]) {
-                    if (this.remoteHPs[id].sprite && this.remoteHPs[id].sprite.parent) {
-                        this.remoteHPs[id].sprite.parent.remove(this.remoteHPs[id].sprite);
-                    }
-                    delete this.remoteHPs[id];
-                }
+                this.disposeHPSprite(id);
                 continue;
             }
 
             if (p.mesh && !this.remoteHPs[id]) {
-                const sprite = this.createHPSprite(this.maxHp);
-                sprite.position.y = 2.0; 
+                const knownHp = (typeof this.remoteHpValues[id] === 'number') ? this.remoteHpValues[id] : this.maxHp;
+                const sprite = this.createHPSprite(knownHp);
+                sprite.position.y = 2.0;
                 p.mesh.add(sprite);
-                this.remoteHPs[id] = { hp: this.maxHp, sprite: sprite };
+                this.remoteHPs[id] = { hp: knownHp, sprite: sprite };
             }
         }
     },
@@ -324,6 +377,8 @@ window.MinigamePlugins['bom_battle'] = {
     },
 
     updateHPSprite: function(id, hp) {
+        id = String(id);
+        this.remoteHpValues[id] = hp;
         let rhp = this.remoteHPs[id];
         if (rhp && rhp.sprite) {
             rhp.hp = hp;
@@ -343,15 +398,26 @@ window.MinigamePlugins['bom_battle'] = {
 
     handleNetwork: function(data) {
         if (data.action === 'sync_hp') {
-            this.updateHPSprite(data.id, data.hp);
+            this.updateHPSprite(String(data.id), data.hp);
+        } else if (data.action === 'bom_finish') {
+            // 早期終了の伝播（爆死して観戦中の側もここで終了する）
+            const senderId = String(data.userId);
+            const mgr = window.MinigameManager;
+            const senderKnown = !mgr || !Array.isArray(mgr.resultData) || mgr.resultData.length === 0 ||
+                mgr.resultData.some(d => String(d.id) === senderId);
+            if (senderKnown && (this.isPlaying || this.isPrepared)) {
+                this.finishBattle(data.reason || 'remote_finish', false);
+            }
         }
     },
 
     onRetire: function(userId) {
-        const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
-        if (userId === myId) {
+        const myId = this._myId();
+        if (String(userId) === myId) {
+            this._retired = true;
+            this._retireScoreValue = this.getScoreValue();
             if (window.MinigameManager && window.MinigameManager.resultData) {
-                const data = window.MinigameManager.resultData.find(d => d.id === userId);
+                const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
                 if (data) {
                     data.isRetired = true;
                     data.scoreValue = this.getScoreValue(); 
@@ -361,13 +427,7 @@ window.MinigamePlugins['bom_battle'] = {
             if (this.hpUI) this.hpUI.style.display = 'none';
         }
         
-        let rhp = this.remoteHPs[userId];
-        if (rhp && rhp.sprite && rhp.sprite.parent) {
-            rhp.sprite.parent.remove(rhp.sprite);
-            rhp.sprite.material.map.dispose();
-            rhp.sprite.material.dispose();
-            delete this.remoteHPs[userId];
-        }
+        this.disposeHPSprite(String(userId));
     },
 
     end: function() {
@@ -401,14 +461,15 @@ window.MinigamePlugins['bom_battle'] = {
         }
 
         for (let id in this.remoteHPs) {
-            let rhp = this.remoteHPs[id];
-            if (rhp.sprite && rhp.sprite.parent) {
-                rhp.sprite.parent.remove(rhp.sprite);
-                rhp.sprite.material.map.dispose();
-                rhp.sprite.material.dispose();
-            }
+            this.disposeHPSprite(id);
         }
         this.remoteHPs = {};
+        this.remoteHpValues = {};
+
+        if (window.ItemSystem && this._origMaxItems !== null) {
+            window.ItemSystem.maxItems = this._origMaxItems;
+            this._origMaxItems = null;
+        }
 
         if (this.originalPlaceFieldItem) {
             if (window.ItemSystem) window.ItemSystem.placeFieldItem = this.originalPlaceFieldItem;

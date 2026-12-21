@@ -7,6 +7,7 @@
 window.HTP_Minigame = {
     modeIdx: 0,
     modes: ['propose', 'receive', 'spectate'],
+    scenarioOffset: 0, phaseResetPending: true,
 
     // UI要素の参照
     mgBtn: null, mgList: null, mgItem: null,
@@ -105,8 +106,8 @@ window.HTP_Minigame = {
                     <div>
                         画面右上の「ミニゲーム」ボタンを押すと、遊べるゲームのリストが表示されます。<br><br>
                         遊びたいゲームを選び、「この設定で申請する」ボタンを押すと、同じ部屋のみんなに募集が送られます。<br><br>
-                        <span style="color:#00ffff; font-weight:bold;">他ユーザーの参加が決まるか、他に参加者が存在する状態で60秒が経過したら、自動的にゲームを開始します。</span><br>
-                        <span style="color:#ffaa00; font-size: 12px; font-weight:bold;">※ただし、プレイヤーが自分1人の場合は、シングルプレイとして直ちに開始することができます。</span>
+                        <span style="color:#00ffff; font-weight:bold;">受付は60秒です。全員が回答するか受付が終わると開始判定になり、参加者が2人以上いればゲームを開始します。</span><br>
+                        <span style="color:#ffaa00; font-size: 12px; font-weight:bold;">※参加者が申請者だけの場合はキャンセルになります。部屋に自分1人だけの場合は、シングルプレイとして直ちに開始します。</span>
                     </div>
                 </div>
                 <div class="htp-page-footer">
@@ -121,8 +122,9 @@ window.HTP_Minigame = {
                     <div class="htp-desc-title">参加の受付と変更</div>
                     <div>
                         誰かがミニゲームを申請すると、画面にポップアップが表示されます。<br>
-                        「参加する」「参加しない（観戦モード）」のどちらかを選んでください。<br><br>
-                        <span style="color:#00ffff; font-weight:bold;">選んだ後も、他ユーザーが選択を終えていない（受付時間中）であれば、右上の「ゲーム詳細」ボタンを押すことで、再度ポップアップを開いて参加状態を切り替えることが可能です。</span>
+                        60秒の受付時間内に「参加する」「参加しない（観戦モード）」のどちらかを選んでください。<br><br>
+                        <span style="color:#00ffff; font-weight:bold;">受付時間中は、右上の「ゲーム詳細」ボタンを押すことで、再度ポップアップを開いて参加状態を切り替えることが可能です。</span><br>
+                        <span style="color:#ffaa00; font-size: 12px; font-weight:bold;">※回答しないまま受付が終わると、観戦扱いになります。</span>
                     </div>
                 </div>
                 <div class="htp-page-footer">
@@ -136,7 +138,7 @@ window.HTP_Minigame = {
                 <div class="htp-desc-area">
                     <div class="htp-desc-title">観戦モードについて</div>
                     <div>
-                        観戦モードは、ミニゲームに参加しなかったり、ミニゲームからリタイアした場合に移行します。<br><br>
+                        観戦モードは、ミニゲームに参加しなかったり、回答しないまま受付が終わったり、ミニゲームからリタイアした場合に移行します。ミニゲームの途中で部屋に入った場合も、終了まで観戦になります。<br><br>
                         キャラクターは半透明になり、他のプレイヤーからは見えず、ゲームに干渉することができなくなります。<br><br>
                         ジャンプボタンが「🔺上昇」と「🔻下降」ボタンに切り替わり、<span style="color:#00ffff; font-weight:bold;">重力を無視して自由に空中を移動することが可能です！</span><br><br>
                         <span style="color:#ffaa00; font-size: 12px; font-weight:bold;">※ミニゲームが終了すると、観戦モードも自動的に終了します。</span>
@@ -183,6 +185,7 @@ window.HTP_Minigame = {
 
     switchMode: function(idx, htpManager) {
         this.modeIdx = idx;
+        this.phaseResetPending = true; // シナリオを最初から再生する
         const mode = this.modes[idx];
 
         document.querySelectorAll('.htp-sub-panel').forEach(p => p.classList.remove('active'));
@@ -258,10 +261,12 @@ window.HTP_Minigame = {
     },
 
     updateScenario: function(time, delta, demo) {
+        if (this.phaseResetPending) { this.scenarioOffset = time; this.phaseResetPending = false; }
+        const localTime = time - this.scenarioOffset;
         const mode = this.modes[this.modeIdx];
-        if (mode === 'propose') this.updatePropose(time, delta, demo);
-        else if (mode === 'receive') this.updateReceive(time, delta, demo);
-        else if (mode === 'spectate') this.updateSpectate(time, delta, demo);
+        if (mode === 'propose') this.updatePropose(localTime, delta, demo);
+        else if (mode === 'receive') this.updateReceive(localTime, delta, demo);
+        else if (mode === 'spectate') this.updateSpectate(localTime, delta, demo);
     },
 
     // ------------------------------------------
@@ -487,16 +492,20 @@ window.HTP_Minigame = {
     },
 
     cleanup: function(htpManager) {
-        htpManager.demo.player.traverse((child) => {
+        this.modeIdx = 0;
+        this.phaseResetPending = true;
+        if (htpManager.demo.player) htpManager.demo.player.traverse((child) => {
             if (child.isMesh && child.material) {
                 const mats = Array.isArray(child.material) ? child.material : [child.material];
                 mats.forEach(m => { m.transparent = false; m.opacity = 1.0; m.needsUpdate = true; });
             }
         });
         
-        htpManager.demo.context.isSpectatorMode = false;
-        htpManager.demo.context.cameraDistance = 8;
-        htpManager.demo.context.cameraHeight = 5;
+        if (htpManager.demo.context) {
+            htpManager.demo.context.isSpectatorMode = false;
+            htpManager.demo.context.cameraDistance = 8;
+            htpManager.demo.context.cameraHeight = 5;
+        }
 
         this.mgBtn = null; this.mgList = null; this.mgItem = null;
         this.mgDetail = null; this.mgApply = null; this.mgPopup = null;

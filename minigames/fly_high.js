@@ -30,12 +30,37 @@ window.MinigamePlugins['fly_high'] = {
     originalReplyMyScore: null,
     originalFog: null, // ★ 元のフォグ設定を退避する変数
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Fly High] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.myScore = 0;
         this.currentHeight = 0;
+        this._syncTimer = 0;
+        this._lastFallPenaltyAt = 0;
+        this._origMaxItems = null;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
 
@@ -87,11 +112,13 @@ window.MinigamePlugins['fly_high'] = {
         // 2. 落下とリタイアのフック
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (typeof player !== 'undefined' && player.position.y < -20) {
-                this.handleFallPenalty();
-            } else {
-                this.originalExecuteRetire.call(window.MinigameManager);
+            // main.js が落下時に立てるフラグで判定する（無ければ本当のリタイア）
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (this._canFallPenalty()) this.handleFallPenalty();
+                return;
             }
+            this.originalExecuteRetire.call(window.MinigameManager);
         };
 
         // 3. スコア(最高高度)の同期フック
@@ -101,6 +128,7 @@ window.MinigamePlugins['fly_high'] = {
                 if (this.state !== 'PLAYING') return;
                 
                 const myData = this.resultData.find(d => String(d.id) === myId);
+                if (!myData || (window.isSpectatorMode && !myData.isRetired)) return;
                 let cVal = 0, cText = "", cStatus = "";
 
                 if (myData && myData.isRetired) {
@@ -161,13 +189,28 @@ window.MinigamePlugins['fly_high'] = {
         };
     },
 
+    // 現在高度を最高高度へ取り込む（最終確定時に古い値にならないように）
+    captureHeight: function() {
+        if (window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
+        if (typeof player !== 'undefined' && player) {
+            this.currentHeight = player.position.y;
+            if (this.currentHeight > this.myScore) this.myScore = this.currentHeight;
+        }
+    },
+
     // 順位ソート用のスコア
     getScoreValue: function() {
+        if (this._isMyRetired() && typeof this._retireScoreValue === 'number') return this._retireScoreValue;
+        this.captureHeight();
         return Math.floor(this.myScore);
     },
-    
+
     getScoreString: function() {
-        return `${Math.floor(this.myScore)}m`;
+        return `${this.getScoreValue()}m`;
+    },
+    getStatusString: function() {
+        if (this._isMyRetired()) return "リタイア";
+        return this.isPlaying ? "プレイ中" : "終了";
     },
 
     // 準備処理 (アイテムの強制フライ化と+3増量)
@@ -177,7 +220,8 @@ window.MinigamePlugins['fly_high'] = {
         if (window.ItemSystem) {
             window.ItemSystem.forceItemType = 'fly'; 
             window.ItemSystem.isStackable = false;     
-            let baseItems = this.settings && this.settings.items ? parseInt(this.settings.items, 10) : 1; 
+            let baseItems = this.settings && this.settings.items ? parseInt(this.settings.items, 10) : 1;
+            if (this._origMaxItems === null) this._origMaxItems = window.ItemSystem.maxItems;
             window.ItemSystem.maxItems = baseItems + 3; // 指定数 + 3 個に変更
 
             // フィールドアイテムの見た目を「🪽」に変更
@@ -233,11 +277,11 @@ window.MinigamePlugins['fly_high'] = {
             }.bind(window.ItemSystem);
 
             // 提案者のみが一気にアイテムを初期出現させる
-            const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
+            const myId = this._myId();
             let isProposer = true;
             if (window.MinigameManager && window.MinigameManager.currentProposal) {
                 const pid = window.MinigameManager.currentProposal.proposerId;
-                if (pid !== myId && pid !== 'host_123') isProposer = false;
+                if (String(pid) !== myId && String(pid) !== 'host_123') isProposer = false;
             }
             if (isProposer) {
                 let currentCount = Object.keys(window.ItemSystem.fieldItems).length;
@@ -267,10 +311,12 @@ window.MinigamePlugins['fly_high'] = {
         if (!this.isPlaying) return;
 
         this.remainTime -= delta;
+        this._syncTimer += delta;
 
-        // 時間切れによる終了判定
+        // 時間切れによる終了判定（終了直前の高度を取り込んでから確定する）
         if (this.remainTime <= 0) {
             this.remainTime = 0;
+            this.captureHeight();
             this.finishGame();
             return;
         }
@@ -281,18 +327,19 @@ window.MinigamePlugins['fly_high'] = {
         if (window.MinigameUI) window.MinigameUI.updateTimer(timeStr);
 
         // 高度の監視とスコア更新
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
+        if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() && typeof player !== 'undefined' && player) {
             this.currentHeight = player.position.y;
-            
-            // 落下判定
-            if (this.currentHeight < -25) {
+
+            // 落下判定（main.js のリスポーン(-30)より手前で検知）
+            if (this.currentHeight < -20) {
                 this.handleFallPenalty();
             } else if (this.currentHeight > Math.max(this.myScore, 0)) { // 最高高度を更新
                 this.myScore = this.currentHeight;
                 this.updateScoreUI();
-                
+
                 // 1秒に1回程度のペースで更新を送信 (負荷軽減)
-                if (Math.floor(this.remainTime * 10) % 10 === 0) {
+                if (this._syncTimer >= 1.0) {
+                    this._syncTimer = 0;
                     this.syncMyScoreToManager();
                 }
             } else {
@@ -303,11 +350,13 @@ window.MinigamePlugins['fly_high'] = {
     },
 
     syncMyScoreToManager: function(statusText = "") {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        if (!this._canSyncScore()) return;
+        this.captureHeight(); // 送信直前の高度で確定する
+        const myId = this._myId();
         let cText = this.getScoreString();
         
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const myData = window.MinigameManager.resultData.find(d => d.id === myId);
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === myId);
             if (myData && !myData.isRetired) {
                 myData.scoreValue = this.getScoreValue();
                 myData.scoreText = cText;
@@ -326,7 +375,7 @@ window.MinigamePlugins['fly_high'] = {
                 scoreValue: this.getScoreValue(),
                 scoreText: cText,
                 statusText: statusText,
-                isRetired: false
+                isRetired: this._isMyRetired()
             });
             window.MultiplayerManager.sendData({
                 type: 'mg_reply_score',
@@ -345,6 +394,9 @@ window.MinigamePlugins['fly_high'] = {
     },
 
     handleFallPenalty: function() {
+        if (!this._canFallPenalty()) return;
+        if (Date.now() - this._lastFallPenaltyAt < 1000) return;
+        this._lastFallPenaltyAt = Date.now();
         if (typeof window.addLog === 'function') {
             window.addLog('<span style="color:#ffaa00;">落下しました。初期位置に戻ります。</span>', 'sys');
         }
@@ -357,8 +409,8 @@ window.MinigamePlugins['fly_high'] = {
             }
         }
 
-        window.isJumping = true; 
-        window.verticalVelocity = 0;
+        if (typeof window.setIsJumping === 'function') window.setIsJumping(true); 
+        if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
         
         if (window.MultiplayerManager && typeof window.MultiplayerManager.forceSendPos === 'function') {
             window.MultiplayerManager.forceSendPos();
@@ -367,9 +419,10 @@ window.MinigamePlugins['fly_high'] = {
 
     finishGame: function() {
         if (!this.isPlaying) return;
+        this.captureHeight(); // isPlaying を落とす前に最終高度を確定する
         this.isPlaying = false;
 
-        this.syncMyScoreToManager("タイムアップ"); 
+        this.syncMyScoreToManager("タイムアップ");
 
         if (window.MinigameManager) {
             window.MinigameManager.endGame();
@@ -377,8 +430,13 @@ window.MinigamePlugins['fly_high'] = {
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) {
+            this.captureHeight();
+            this._retired = true;
+            this._retireScoreValue = Math.floor(this.myScore);
+        }
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const data = window.MinigameManager.resultData.find(d => d.id === userId);
+            const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
                 data.isRetired = true;
                 data.scoreValue = this.getScoreValue(); 
@@ -411,6 +469,10 @@ window.MinigamePlugins['fly_high'] = {
         if (window.ItemSystem) {
             if (this.originalPlaceFieldItem) window.ItemSystem.placeFieldItem = this.originalPlaceFieldItem;
             if (this.originalUpdateSlotUI) window.ItemSystem.updateSlotUI = this.originalUpdateSlotUI;
+            if (this._origMaxItems !== null) {
+                window.ItemSystem.maxItems = this._origMaxItems;
+                this._origMaxItems = null;
+            }
             window.ItemSystem.mySlotItem = null;
             window.ItemSystem.isFlyMode = false;
             window.ItemSystem.isCoolingDown = false;

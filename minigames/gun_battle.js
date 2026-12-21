@@ -47,9 +47,31 @@ window.MinigamePlugins['gun_battle'] = {
     
     prevKbTimer: 0,
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Gun Battle] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
@@ -63,23 +85,28 @@ window.MinigamePlugins['gun_battle'] = {
         
         this.myPositionHistory = [];
         this.remoteHPs = {};
+        this.remoteHpValues = {};
         this.visualLines = [];
         this.prevKbTimer = 0;
+        this._origMaxItems = null;
 
         // 1. 落下処理のフック
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (typeof player !== 'undefined' && player.position.y < -20) {
-                this.handleFallPenalty();
-            } else {
-                this.originalExecuteRetire.call(window.MinigameManager);
+            // main.js が落下時に立てるフラグで判定する（無ければ本当のリタイア）
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (this._canFallPenalty()) this.handleFallPenalty();
+                return;
             }
+            this.originalExecuteRetire.call(window.MinigameManager);
         };
 
         // 2. アイテムシステムのフック
         if (window.ItemSystem) {
             let baseItems = this.settings && this.settings.items ? parseInt(this.settings.items, 10) : 0;
-            window.ItemSystem.maxItems = baseItems; 
+            if (this._origMaxItems === null) this._origMaxItems = window.ItemSystem.maxItems;
+            window.ItemSystem.maxItems = baseItems;
             window.ItemSystem.isStackable = true;
             
             const self = this;
@@ -102,6 +129,8 @@ window.MinigamePlugins['gun_battle'] = {
 
             this.originalUseItem = window.ItemSystem.useItem;
             window.ItemSystem.useItem = function() {
+                // 観戦者・リタイア者・不参加者は発砲もアイテム使用もできない
+                if (window.isSpectatorMode || self._isMyRetired() || !self._isParticipant()) return;
                 if (!this.mySlotItem) {
                     if (!self.isReloading && self.ammo > 0 && self.isPlaying && self.invincibleTimer <= 0 && !self.isRespawning) {
                         self.fireGun();
@@ -138,6 +167,7 @@ window.MinigamePlugins['gun_battle'] = {
                 
                 const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
                 const myData = this.resultData.find(d => String(d.id) === myId);
+                if (!myData || (window.isSpectatorMode && !myData.isRetired)) return;
 
                 let cVal = self.getScoreValue();
                 let cText = self.getScoreString();
@@ -239,7 +269,7 @@ window.MinigamePlugins['gun_battle'] = {
             this.respawnTimer -= delta;
             if (typeof player !== 'undefined' && player) {
                 if (window.moveVector) window.moveVector.set(0, 0);   
-                window.verticalVelocity = 0;
+                if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
                 
                 const isVisible = Math.floor(this.respawnTimer * 10) % 2 === 0;
                 player.traverse(child => { if (child.isMesh) child.visible = isVisible; });
@@ -254,20 +284,21 @@ window.MinigamePlugins['gun_battle'] = {
             return;
         }
 
-        // ボムのノックバック被弾処理
-        if (!window.isSpectatorMode && this.invincibleTimer <= 0) {
+        // ボムのノックバック被弾処理（立ち上がりのみ。無敵明けの遅延被弾を防ぐ）
+        {
             let kbTimer = 0;
             if (window.ItemEffects && window.ItemEffects.knockback) kbTimer = window.ItemEffects.knockback.timer;
             else if (window.ItemSystem && window.ItemSystem.knockback) kbTimer = window.ItemSystem.knockback.timer;
 
-            if (kbTimer > 0 && this.prevKbTimer <= 0) {
+            if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() &&
+                this.invincibleTimer <= 0 && kbTimer > 0 && this.prevKbTimer <= 0) {
                 this.takeDamage(5, "Bomb");
             }
             this.prevKbTimer = kbTimer;
         }
 
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
-            if (player.position.y < -25) {
+        if (this._canFallPenalty() && typeof player !== 'undefined' && player) {
+            if (player.position.y < -20) {
                 this.handleFallPenalty();
             }
         }
@@ -277,6 +308,10 @@ window.MinigamePlugins['gun_battle'] = {
     // 射撃とヒット判定
     // ==========================================
     fireGun: function() {
+        // 観戦者・リタイア者・不参加者・カウントダウン中は発砲できない
+        if (!this.isPlaying || window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
+        if (this.isReloading || this.ammo <= 0 || this.invincibleTimer > 0 || this.isRespawning) return;
+        if (typeof player === 'undefined' || !player) return;
         this.ammo--;
         if (window.ItemSystem) window.ItemSystem.updateSlotUI();
         
@@ -328,6 +363,9 @@ window.MinigamePlugins['gun_battle'] = {
             for (let id in window.MultiplayerManager.otherPlayers) {
                 let op = window.MultiplayerManager.otherPlayers[id];
                 if (!op.mesh || op.isSpectator) continue;
+                const mgr = window.MinigameManager;
+                const od = (mgr && mgr.resultData) ? mgr.resultData.find(d => String(d.id) === String(id)) : null;
+                if (od && od.isRetired) continue;
                 
                 let targetPos = op.mesh.position.clone();
                 targetPos.y += 1.0; 
@@ -359,8 +397,19 @@ window.MinigamePlugins['gun_battle'] = {
     },
 
     checkHit: function(shotData) {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
-        if (shotData.shooterId === myId || window.isSpectatorMode || this.invincibleTimer > 0 || this.isRespawning) return;
+        const myId = this._myId();
+        if (String(shotData.shooterId) === myId || window.isSpectatorMode || this._isMyRetired() ||
+            !this._isParticipant() || !this.isPlaying || this.invincibleTimer > 0 || this.isRespawning) return;
+        // 観戦者・リタイア者・不参加者からの射撃は無効
+        {
+            const mgr = window.MinigameManager;
+            if (mgr && Array.isArray(mgr.resultData) && mgr.resultData.length > 0) {
+                const sd = mgr.resultData.find(d => String(d.id) === String(shotData.shooterId));
+                if (!sd || sd.isRetired) return;
+            }
+            const shooter = window.MultiplayerManager && window.MultiplayerManager.otherPlayers[String(shotData.shooterId)];
+            if (shooter && shooter.isSpectator) return;
+        }
 
         let histPos = this.getClosestHistory(shotData.timestamp);
         let origin = new THREE.Vector3(shotData.origin.x, shotData.origin.y, shotData.origin.z);
@@ -451,6 +500,7 @@ window.MinigamePlugins['gun_battle'] = {
     // ダメージ・デス処理
     // ==========================================
     takeDamage: function(amount, attackerId) {
+        if (!this.isPlaying || window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
         if (this.hp <= 0 || this.isRespawning) return;
         
         let actualDamage = Math.min(amount, this.hp);
@@ -475,8 +525,8 @@ window.MinigamePlugins['gun_battle'] = {
         let killerName = "何者か";
         if (attackerId === 'Bomb') killerName = "爆弾";
         else if (attackerId === 'Fall') killerName = "落下";
-        else if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers[attackerId]) {
-            killerName = window.MultiplayerManager.otherPlayers[attackerId].name;
+        else if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers[String(attackerId)]) {
+            killerName = window.MultiplayerManager.otherPlayers[String(attackerId)].name;
         }
 
         const myName = (window.GameState && window.GameState.userInfo) ? (window.GameState.userInfo.user_name || window.GameState.userInfo.name || "Player") : "Player";
@@ -504,6 +554,7 @@ window.MinigamePlugins['gun_battle'] = {
     },
 
     handleFallPenalty: function() {
+        if (!this._canFallPenalty()) return;
         if (this.isRespawning) return;
         let damage = this.hp;
         if (damage > 0) {
@@ -528,21 +579,22 @@ window.MinigamePlugins['gun_battle'] = {
             this.checkHit(data);
 
         } else if (data.action === 'gun_hit') {
-            if (data.targetId !== myId) {
-                this.updateRemoteHPSprite(data.targetId, data.hp);
+            if (String(data.targetId) !== myId) {
+                this.updateRemoteHPSprite(String(data.targetId), data.hp);
             }
-            if (data.shooterId === myId) {
+            if (String(data.shooterId) === myId) {
                 this.showHitMarker();
             }
         } else if (data.action === 'sync_hp') {
-            if (data.userId !== myId) {
-                this.updateRemoteHPSprite(data.userId, data.hp);
+            if (String(data.userId) !== myId) {
+                this.updateRemoteHPSprite(String(data.userId), data.hp);
             }
         }
     },
 
     syncMyScoreToManager: function(statusText = "") {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        if (!this._canSyncScore()) return;
+        const myId = this._myId();
         
         if (window.MinigameManager && window.MinigameManager.resultData) {
             const myData = window.MinigameManager.resultData.find(d => String(d.id) === myId);
@@ -564,13 +616,14 @@ window.MinigamePlugins['gun_battle'] = {
                 scoreValue: this.getScoreValue(),
                 scoreText: this.getScoreString(),
                 statusText: statusText,
-                isRetired: false
+                isRetired: this._isMyRetired()
             });
         }
     },
 
     broadcastHP: function() {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        if (window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
+        const myId = this._myId();
         if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
             window.MultiplayerManager.sendData({
                 type: 'mg_plugin_sync',
@@ -649,28 +702,44 @@ window.MinigamePlugins['gun_battle'] = {
         }
     },
 
+    disposeHPSprite: function(id) {
+        const rhp = this.remoteHPs[id];
+        if (!rhp) return;
+        if (rhp.sprite) {
+            if (rhp.sprite.parent) rhp.sprite.parent.remove(rhp.sprite);
+            if (rhp.sprite.material) {
+                if (rhp.sprite.material.map) rhp.sprite.material.map.dispose();
+                rhp.sprite.material.dispose();
+            }
+        }
+        delete this.remoteHPs[id];
+    },
+
     updateRemoteHPs: function() {
         if (!window.MultiplayerManager) return;
         const others = window.MultiplayerManager.otherPlayers;
-        
+
+        for (let id in this.remoteHPs) {
+            if (!others[id]) {
+                this.disposeHPSprite(id);
+                delete this.remoteHpValues[id];
+            }
+        }
+
         for (let id in others) {
             let p = others[id];
-            
+
             if (p.isSpectator || !p.mesh) {
-                if (this.remoteHPs[id]) {
-                    if (this.remoteHPs[id].sprite && this.remoteHPs[id].sprite.parent) {
-                        this.remoteHPs[id].sprite.parent.remove(this.remoteHPs[id].sprite);
-                    }
-                    delete this.remoteHPs[id];
-                }
+                this.disposeHPSprite(id);
                 continue;
             }
 
             if (p.mesh && !this.remoteHPs[id]) {
-                const sprite = this.createHPSprite(this.maxHp);
-                sprite.position.y = 2.0; 
+                const knownHp = (typeof this.remoteHpValues[id] === 'number') ? this.remoteHpValues[id] : this.maxHp;
+                const sprite = this.createHPSprite(knownHp);
+                sprite.position.y = 2.0;
                 p.mesh.add(sprite);
-                this.remoteHPs[id] = { hp: this.maxHp, sprite: sprite };
+                this.remoteHPs[id] = { hp: knownHp, sprite: sprite };
             }
         }
     },
@@ -695,6 +764,8 @@ window.MinigamePlugins['gun_battle'] = {
     },
 
     updateRemoteHPSprite: function(id, hp) {
+        id = String(id);
+        this.remoteHpValues[id] = hp;
         let rhp = this.remoteHPs[id];
         if (rhp && rhp.sprite) {
             rhp.hp = hp;
@@ -721,6 +792,8 @@ window.MinigamePlugins['gun_battle'] = {
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) this._retired = true;
+        this.disposeHPSprite(String(userId));
         if (window.MinigameManager && window.MinigameManager.resultData) {
             const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
@@ -767,20 +840,20 @@ window.MinigamePlugins['gun_battle'] = {
         this.visualLines = [];
 
         for (let id in this.remoteHPs) {
-            let rhp = this.remoteHPs[id];
-            if (rhp.sprite && rhp.sprite.parent) {
-                rhp.sprite.parent.remove(rhp.sprite);
-                rhp.sprite.material.map.dispose();
-                rhp.sprite.material.dispose();
-            }
+            this.disposeHPSprite(id);
         }
         this.remoteHPs = {};
+        this.remoteHpValues = {};
+        if (window.ItemSystem && this._origMaxItems !== null) {
+            window.ItemSystem.maxItems = this._origMaxItems;
+            this._origMaxItems = null;
+        }
         this.myPositionHistory = [];
     },
 
-    getScoreValue: function() { return -this.totalDamageTaken; },
-    getScoreString: function() { return `被ダメ: ${this.totalDamageTaken}`; },
-    getStatusString: function() { return this.isPlaying ? "生存中" : "終了"; }
+    getScoreValue: function() { return this._isMyRetired() ? -9999 : -this.totalDamageTaken; },
+    getScoreString: function() { return this._isMyRetired() ? "-" : `被ダメ: ${this.totalDamageTaken}`; },
+    getStatusString: function() { if (this._isMyRetired()) return "リタイア"; return this.isPlaying ? "生存中" : "終了"; }
 };
 
 

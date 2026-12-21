@@ -123,9 +123,9 @@ window.HTP_Item = {
                 <div class="htp-desc-area">
                     <div class="htp-desc-title">🕸️ ネット (罠)</div>
                     <div>
-                        使用すると、自分がいる地面に透明な罠（ネット）を設置します。<br><br>
+                        使用すると、自分がいる地面に🕸️の罠（ネット）を設置します。罠は目に見えるので、避けて通ることもできます。<br><br>
                         <span style="color:#ffaa00; font-weight:bold;">ライバルが罠を踏むと捕まり、5秒間だけ移動やジャンプができなくなります！</span><br>
-                        設置後1秒以降は自分にも引っかかるので、置き逃げ推奨です。
+                        誰も踏まなければ罠はそのまま残り続けます。設置後1秒以降は自分にも引っかかるので、置き逃げ推奨です。
                     </div>
                 </div>
                 <div class="htp-page-footer">
@@ -218,6 +218,7 @@ window.HTP_Item = {
     },
 
     create3DObjects: function(htpManager) {
+        this.dispose3DObjects(htpManager); // 前回分が残っていたら先に破棄する
         const scene = htpManager.demo.scene;
 
         this.dummyItem = new THREE.Group();
@@ -570,12 +571,30 @@ window.HTP_Item = {
         }
     },
 
+    dispose3DObjects: function(htpManager) {
+        const scene = htpManager && htpManager.demo ? htpManager.demo.scene : null;
+        const targets = [this.dummyItem, this.enemy, this.bombGroup, this.expGroup, this.netMesh];
+        targets.forEach(obj => {
+            if (!obj) return;
+            if (scene) scene.remove(obj);
+            obj.traverse(child => {
+                if (child.geometry) child.geometry.dispose();
+                if (child.material) {
+                    const mats = Array.isArray(child.material) ? child.material : [child.material];
+                    mats.forEach(m => {
+                        if (m.map) m.map.dispose();
+                        m.dispose();
+                    });
+                }
+            });
+        });
+        this.dummyItem = null; this.enemy = null; this.bombGroup = null;
+        this.expGroup = null; this.expSphere = null; this.expRing = null; this.netMesh = null;
+    },
+
     cleanup: function(htpManager) {
-        if (this.dummyItem) htpManager.demo.scene.remove(this.dummyItem);
-        if (this.enemy) htpManager.demo.scene.remove(this.enemy);
-        if (this.bombGroup) htpManager.demo.scene.remove(this.bombGroup);
-        if (this.expGroup) htpManager.demo.scene.remove(this.expGroup);
-        if (this.netMesh) htpManager.demo.scene.remove(this.netMesh);
+        this.dispose3DObjects(htpManager);
+        this.modeIdx = 0;
         
         this.stick = null; this.arrow = null; this.fingerMove = null;
         this.slotUI = null; this.slotIcon = null; this.slotTimer = null; this.fingerSlot = null;

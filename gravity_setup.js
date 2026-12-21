@@ -6,12 +6,19 @@
 // ====== アプリを閉じた時の自動退室処理 ======
 
 // 退室処理を行う関数
+let autoExitDone = false;
 function autoExitRoom() {
+    // beforeunload と pagehide が両方発火しても exit は1回だけ送る
+    if (autoExitDone) return;
     // もし SDK が読み込まれていて、退室メソッドが存在すれば実行する
     if (window.AgentSDK && window.AgentSDK.room && typeof window.AgentSDK.room.exit === 'function') {
+        autoExitDone = true;
         // ※ここでは await は使えません（ページが閉じる寸前で非同期処理を待てないため）
         // APIを呼び出して、結果を待たずに通信だけ投げます
-        window.AgentSDK.room.exit();
+        try {
+            const exitResult = window.AgentSDK.room.exit();
+            if (exitResult && typeof exitResult.catch === 'function') exitResult.catch(() => {});
+        } catch (e) { /* 閉じる寸前のため握り潰す */ }
         
         // 念のため、同期的な通信（Beacon）をサポートしている環境向けに
         // GRAVITYのサーバーに「離脱した」という信号を別途送るような設計もありますが、
@@ -31,7 +38,7 @@ window.addEventListener('pagehide', function (e) {
 });
 
 
-document.addEventListener('DOMContentLoaded', async () => {
+async function initGravitySetup() {
 
     // ★変更: isHost（ルーム作成者かどうか）のフラグを追加
     const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false };
@@ -43,6 +50,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
     const roomListContainer = document.getElementById('room-list');
     const msgElement = document.getElementById('loading-msg');
+
+    // SDK呼び出しが返ってこない場合に画面が止まらないようタイムアウトを付ける (A14)
+    // ※タイムアウトしてもSDK側の処理自体はキャンセルできない点に注意
+    function withTimeout(promise, ms, label) {
+        return Promise.race([
+            Promise.resolve(promise),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('SDK timeout: ' + label)), ms))
+        ]);
+    }
+
+    let roomOperationInProgress = false; // 作成/入室の二重実行防止
+    let gameRunPrepared = false;         // prepareGameRun の二重実行防止 (A6)
+    let fallbackDone = false;
+    let roomListGeneration = 0;          // ルーム一覧の古い応答で上書きしない
 
     function showScreen(screenName) {
         Object.values(screens).forEach(s => { if(s) s.classList.remove('active'); });
@@ -73,10 +94,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 console.log("SDK User Info:", State.userInfo);
                 
                 try {
-                    const roomRes = await window.AgentSDK.room.getRoomId();
+                    const roomRes = await withTimeout(window.AgentSDK.room.getRoomId(), 10000, 'getRoomId');
                     if (roomRes && roomRes.room_id) {
-                        await joinExistingRoom(roomRes.room_id);
-                        return; 
+                        // 既存ルームへの自動参加。失敗してもロビーに戻す (A14)
+                        await joinExistingRoom(roomRes.room_id, true);
+                        return;
                     }
                 } catch(e) {
                     console.log("既存のルームIDなし");
@@ -99,6 +121,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 2. ローカルフォールバック
     // =========================================
     function fallbackToLocalMode(reasonMsg) {
+        if (fallbackDone) return;
+        fallbackDone = true;
         State.isLocalMode = true;
         const dummyUserId = Math.floor(Math.random() * 10000);
         State.userInfo = { name: 'Guest_' + dummyUserId, user_id: dummyUserId, portrait: '' };
@@ -143,28 +167,32 @@ document.addEventListener('DOMContentLoaded', async () => {
     const btnJoinById = document.getElementById('btn-join-by-id');
     if (btnJoinById) {
         btnJoinById.addEventListener('click', async function() {
+            if (roomOperationInProgress || gameRunPrepared) return;
             const inputId = document.getElementById('input-room-id').value.trim();
             if (!inputId) {
                 alert("ルームIDを入力してください。");
                 return;
             }
             
+            roomOperationInProgress = true;
             const originalText = this.innerText;
             this.innerText = "入室中...";
             this.disabled = true;
 
             try {
-                const res = await window.AgentSDK.room.join({ room_id: inputId });
+                const res = await withTimeout(window.AgentSDK.room.join({ room_id: inputId }), 15000, 'join');
                 if (res && res.errno === 0) {
                     prepareGameRun(inputId, res.data.user_list);
                 } else {
                     alert("入室できませんでした。IDが間違っているか、満室です。");
+                    roomOperationInProgress = false;
                     this.innerText = originalText;
                     this.disabled = false;
                 }
             } catch(e) {
                 console.error("Join Private Room Error:", e);
                 alert("通信エラーが発生しました。");
+                roomOperationInProgress = false;
                 this.innerText = originalText;
                 this.disabled = false;
             }
@@ -172,7 +200,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function handleCreateRoom(permission, btnElement) {
-        if(btnCreatePub) btnCreatePub.disabled = true; 
+        if (roomOperationInProgress || gameRunPrepared) return;
+        roomOperationInProgress = true;
+        if(btnCreatePub) btnCreatePub.disabled = true;
         if(btnCreatePriv) btnCreatePriv.disabled = true;
         const originalText = btnElement.innerHTML;
         btnElement.innerHTML = "作成中...";
@@ -180,17 +210,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         const maxPlayers = 10;
 
         try {
-            const res = await window.AgentSDK.room.create({ max_players: maxPlayers, room_permission: permission });
+            const res = await withTimeout(window.AgentSDK.room.create({ max_players: maxPlayers, room_permission: permission }), 15000, 'create');
             if (res && res.errno === 0) {
                 // ★追加: ルームを作成した場合は isHost フラグを立てる
                 State.isHost = true;
                 prepareGameRun(res.data.room_id, [State.userInfo]);
             } else {
                 alert("ルーム作成に失敗しました: " + (res.errmsg || ''));
+                roomOperationInProgress = false;
                 resetCreateButtons(originalText, btnElement);
             }
         } catch(e) {
             console.error("Create Room Error:", e);
+            roomOperationInProgress = false;
             resetCreateButtons(originalText, btnElement);
         }
     }
@@ -203,9 +235,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     async function refreshRoomList() {
         if (!roomListContainer || State.isLocalMode) return;
+        const generation = ++roomListGeneration;
         roomListContainer.innerHTML = '<div class="empty-text">検索中...</div>';
         try {
-            const res = await window.AgentSDK.room.getPublicRoomList();
+            const res = await withTimeout(window.AgentSDK.room.getPublicRoomList(), 10000, 'getPublicRoomList');
+            if (generation !== roomListGeneration) return; // より新しい取得が始まっていたら破棄
             if (res && res.errno === 0) {
                 const list = res.data.list || [];
                 if (list.length === 0) { 
@@ -237,22 +271,30 @@ document.addEventListener('DOMContentLoaded', async () => {
                 roomListContainer.innerHTML = '<div class="empty-text">リストの取得に失敗しました。</div>';
             }
         } catch(e) {
+            if (generation !== roomListGeneration) return;
             console.error(e);
             roomListContainer.innerHTML = '<div class="empty-text">エラーが発生しました。</div>';
         }
     }
 
-    async function joinExistingRoom(roomId) {
+    async function joinExistingRoom(roomId, isAutoJoin = false) {
+        if (roomOperationInProgress || gameRunPrepared) return;
+        roomOperationInProgress = true;
         try {
-            const res = await window.AgentSDK.room.join({ room_id: roomId });
+            const res = await withTimeout(window.AgentSDK.room.join({ room_id: roomId }), 15000, 'join');
             if (res && res.errno === 0) {
                 prepareGameRun(roomId, res.data.user_list);
             } else {
-                alert("ルームへの参加に失敗しました: " + (res.errmsg || '満室または存在しません'));
+                roomOperationInProgress = false;
+                // 自動参加の失敗時はローディング画面のまま止まらないようロビーを出す (A14)
+                if (!isAutoJoin) alert("ルームへの参加に失敗しました: " + (res.errmsg || '満室または存在しません'));
+                showScreen('room');
                 refreshRoomList();
             }
         } catch(e) {
             console.error("Join Room Error:", e);
+            roomOperationInProgress = false;
+            showScreen('room');
             refreshRoomList();
         }
     }
@@ -261,12 +303,50 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 4. マッチング完了、ゲームスクリプト(loader.js)起動
     // =========================================
     function prepareGameRun(roomId, userList) {
-        State.currentRoomId = roomId; 
+        if (gameRunPrepared) return; // 二重実行で loader を二重に読み込まない (A6)
+        gameRunPrepared = true;
+        State.currentRoomId = roomId;
         State.roomUsers = userList || [State.userInfo];
-        
-        window.AgentSDK.room.receiveMessage((payload) => {
-            if (typeof window.onMultiplayerMessage === 'function') {
+
+        // loader / multiplayer.js の読込前に届いたメッセージを捨てずにキューし、
+        // 受信ハンドラが用意できてから順番に配送する (A6)。
+        // scene 等の初期化前に配送すると入室処理が例外になるため、
+        // loader が初期化完了時に立てる window.__fallGraGameReady も待つ。
+        const pendingMessages = [];
+        let messagePollTimer = null;
+
+        function canDeliverMessages() {
+            return typeof window.onMultiplayerMessage === 'function' && window.__fallGraGameReady === true;
+        }
+        function deliverMessage(payload) {
+            try {
                 window.onMultiplayerMessage(payload);
+            } catch (e) {
+                // 1件の例外で後続のキューが止まらないようにする
+                console.error('Multiplayer message handling failed:', e);
+            }
+        }
+        function flushPendingMessages() {
+            if (!canDeliverMessages()) return;
+            if (messagePollTimer) { clearInterval(messagePollTimer); messagePollTimer = null; }
+            while (pendingMessages.length > 0) {
+                deliverMessage(pendingMessages.shift());
+            }
+        }
+        function queueMessage(payload) {
+            pendingMessages.push(payload);
+            if (pendingMessages.length > 1000) pendingMessages.shift(); // 上限 (古いものから破棄)
+            if (!messagePollTimer) {
+                messagePollTimer = setInterval(flushPendingMessages, 100);
+            }
+        }
+
+        window.AgentSDK.room.receiveMessage((payload) => {
+            if (canDeliverMessages() && pendingMessages.length === 0) {
+                deliverMessage(payload);
+            } else {
+                queueMessage(payload);
+                flushPendingMessages(); // 配送可能なら順序を保ったまま即流す
             }
         });
         
@@ -289,5 +369,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // アプリ開始
     initSDK();
-});
+}
+
+// gravity_setup.js の読込が DOMContentLoaded より遅れても起動する
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initGravitySetup);
+} else {
+    initGravitySetup();
+}
 

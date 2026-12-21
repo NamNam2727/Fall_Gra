@@ -6,7 +6,8 @@
 
 window.HTP_Communication = {
     modeIdx: 0,
-    modes: ['chat', 'shortcut', 'member'], 
+    modes: ['chat', 'shortcut', 'member'],
+    scenarioOffset: 0, phaseResetPending: true,
 
     // UI要素の参照
     chatContainer: null, 
@@ -153,9 +154,9 @@ window.HTP_Communication = {
                 <div class="htp-desc-area">
                     <div class="htp-desc-title">チャットについて</div>
                     <div>
-                        画面左下のチャットタブ、または「▼/▲」ボタンをスワイプ（ドラッグ）することで、チャットウィンドウのサイズを自由に変更できます。<br><br>
+                        チャットタブ表示中に、画面左下の「チャット」タブや「▼/▲」ボタンを上下にドラッグすると、チャットウィンドウのサイズを自由に変更できます。<br><br>
                         「▼」ボタンをタップするとウィンドウを閉じることができ、「▲」をタップすると元のサイズに戻ります。<br><br>
-                        <span style="color:#00ffff; font-weight:bold;">チャットを閉じている間に新しいメッセージが届くと、タブの上に5秒間メッセージ（フローティングログ）が表示されます。</span>
+                        <span style="color:#00ffff; font-weight:bold;">チャット画面を開いていない間に新しいメッセージが届くと、タブの上に5秒間メッセージ（フローティングログ）が表示されます。</span>
                     </div>
                 </div>
                 <div class="htp-page-footer">
@@ -186,7 +187,7 @@ window.HTP_Communication = {
                     <div class="htp-desc-title">メンバーリスト</div>
                     <div>
                         画面右側の「メンバーリスト」ボタンをタップすると、現在同じ部屋にいるプレイヤーの一覧と状態を確認できます。<br><br>
-                        <span style="color:#00ffff; font-weight:bold;">タイトルバーにある「ルームID」の横のコピーボタンをタップしてIDを共有することで、他の人を自分のルームに招待することができます。</span><br><br>
+                        <span style="color:#00ffff; font-weight:bold;">タイトルバーにある「ルームID」の横のコピーボタンをタップしてIDを共有することで、他の人を自分のルームに招待することができます。</span>（1人プレイの時はルームIDは表示されません）<br><br>
 
 <span style="color:#ffcc00; font-weight:bold;">メンバーリストのメンバーをタップすると、タップしたメンバーのプロフィールに移動できます。<br>仲良くなった人をフォローしたり、個チャを送るのに便利です。</span>
 
@@ -232,6 +233,7 @@ window.HTP_Communication = {
 
     switchMode: function(idx, htpManager) {
         this.modeIdx = idx;
+        this.phaseResetPending = true; // シナリオを最初から再生する
         const mode = this.modes[idx];
 
         document.querySelectorAll('.htp-sub-panel').forEach(p => p.classList.remove('active'));
@@ -288,6 +290,8 @@ window.HTP_Communication = {
     },
 
     updateScenario: function(time, delta, demo) {
+        if (this.phaseResetPending) { this.scenarioOffset = time; this.phaseResetPending = false; }
+        time = time - this.scenarioOffset;
         demo.context.moveVector.set(0, 0);
         const targetAngle = Math.PI; 
         const rotQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), targetAngle);
@@ -579,6 +583,8 @@ window.HTP_Communication = {
     },
 
     cleanup: function(htpManager) {
+        this.modeIdx = 0;
+        this.phaseResetPending = true;
         this.chatContainer = null;
         this.chatArea = null;
         this.tabToggle = null;
@@ -590,7 +596,7 @@ window.HTP_Communication = {
         this.finger = null;
         
         this.scBtn1 = null;
-        this.scBtns = null;
+        this.scBtns = [];
         this.editBtn = null;
         this.chatContentArea = null;
         

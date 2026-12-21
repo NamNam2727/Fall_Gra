@@ -32,9 +32,31 @@ window.MinigamePlugins['hot_zone'] = {
 
     originalExecuteRetire: null,
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Hot Zone] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
@@ -51,11 +73,13 @@ window.MinigamePlugins['hot_zone'] = {
         // 落下フック
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (typeof player !== 'undefined' && player.position.y < -20) {
-                this.handleFallPenalty();
-            } else {
-                this.originalExecuteRetire.call(window.MinigameManager);
+            // main.js が落下時に立てるフラグで判定する（無ければ本当のリタイア）
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (this._canFallPenalty()) this.handleFallPenalty();
+                return;
             }
+            this.originalExecuteRetire.call(window.MinigameManager);
         };
     },
 
@@ -103,7 +127,8 @@ window.MinigamePlugins['hot_zone'] = {
         const prng = this.createPRNG(seed);
         this.zonePositions = [];
         
-        for (let i = 0; i < 100; i++) {
+        const count = Math.max(100, Math.ceil((this.timeLimit * 60) / this.zoneChangeInterval) + 2);
+        for (let i = 0; i < count; i++) {
             let idx = Math.floor(prng() * this.validFloors.length);
             this.zonePositions.push(this.validFloors[idx]);
         }
@@ -141,24 +166,37 @@ window.MinigamePlugins['hot_zone'] = {
     // ==========================================
     // 3. ゲームループと判定
     // ==========================================
+    // 準備処理（途中入室・遅延開始でもゾーンが見えるよう start/update どちらからでも呼べる）
+    prepare: function() {
+        if (this.isPrepared) return true;
+        if (!window.MinigameManager || !(window.MinigameManager.targetStartTime > 0)) return false;
+        this.isPrepared = true;
+        this.collectValidFloors();
+        this.generateZonePositions(window.MinigameManager.targetStartTime);
+        this.createZoneMesh();
+        this.createUI();
+        // 既に開始済みなら現在のフェーズのゾーンを即表示する
+        if (this.isPlaying) {
+            const elapsed = Math.max(0, (this.timeLimit * 60) - this.remainTime);
+            const phase = Math.floor(elapsed / this.zoneChangeInterval);
+            this.currentZoneIndex = -1;
+            this.updateZonePosition(phase);
+        }
+        return true;
+    },
+
     start: function() {
         console.log("[Hot Zone] Game Started!");
         this.isPlaying = true;
         this.remainTime = this.timeLimit * 60;
-        
-        // ゲーム開始時に強制的に0番目のフェーズに更新
-        this.updateZonePosition(0);
+        this.prepare();
+        // ゲーム開始時に強制的に現在のフェーズへ更新（準備前なら index を進めない）
+        if (this.isPrepared && this.currentZoneIndex < 0) this.updateZonePosition(0);
     },
 
     update: function(delta) {
         if (!this.isPrepared) {
-            if (window.MinigameManager && window.MinigameManager.targetStartTime > 0) {
-                this.isPrepared = true;
-                this.collectValidFloors();
-                this.generateZonePositions(window.MinigameManager.targetStartTime);
-                this.createZoneMesh();
-                this.createUI();
-            }
+            this.prepare();
             return;
         }
 
@@ -171,8 +209,8 @@ window.MinigamePlugins['hot_zone'] = {
             return;
         }
 
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
-            if (player.position.y < -25) {
+        if (this._canFallPenalty() && typeof player !== 'undefined' && player) {
+            if (player.position.y < -20) {
                 this.handleFallPenalty();
             }
         }
@@ -241,7 +279,7 @@ window.MinigamePlugins['hot_zone'] = {
         // ====================================================
         // ★ スコア加算判定（縮小された半径を使用）
         // ====================================================
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
+        if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() && typeof player !== 'undefined' && player) {
             let pos = this.zonePositions[this.currentZoneIndex];
             if (pos) {
                 let dx = player.position.x - pos.x;
@@ -265,9 +303,10 @@ window.MinigamePlugins['hot_zone'] = {
     },
 
     updateZonePosition: function(phaseIndex) {
-        this.currentZoneIndex = phaseIndex;
         let pos = this.zonePositions[phaseIndex];
-        
+        if (!pos || !this.zoneGroup) return; // 準備前はフェーズを進めない
+        this.currentZoneIndex = phaseIndex;
+
         if (pos && this.zoneGroup) {
             this.zoneGroup.position.set(pos.x, pos.y, pos.z);
             
@@ -286,11 +325,12 @@ window.MinigamePlugins['hot_zone'] = {
     // 4. UI・スコア・リザルト管理
     // ==========================================
     syncMyScoreToManager: function(statusText = "") {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        if (!this._canSyncScore()) return;
+        const myId = this._myId();
         let cText = `${this.myScore} pt`;
         
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const myData = window.MinigameManager.resultData.find(d => d.id === myId);
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === myId);
             if (myData && !myData.isRetired) {
                 myData.scoreValue = this.myScore;
                 myData.scoreText = cText;
@@ -309,7 +349,7 @@ window.MinigamePlugins['hot_zone'] = {
                 scoreValue: this.myScore,
                 scoreText: cText,
                 statusText: statusText,
-                isRetired: false
+                isRetired: this._isMyRetired()
             });
             window.MultiplayerManager.sendData({
                 type: 'mg_reply_score',
@@ -328,6 +368,7 @@ window.MinigamePlugins['hot_zone'] = {
     },
 
     handleFallPenalty: function() {
+        if (!this._canFallPenalty()) return;
         if (this.isRespawning) return;
         this.isRespawning = true;
         this.respawnTimer = 3.0; 
@@ -342,8 +383,8 @@ window.MinigamePlugins['hot_zone'] = {
                 window.MapManager.respawnPlayer();
             } else {
                 player.position.set(0, 20, 0); 
-                window.verticalVelocity = 0;
-                window.isJumping = true; 
+                if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
+                if (typeof window.setIsJumping === 'function') window.setIsJumping(true); 
             }
             if (window.ItemSystem) window.ItemSystem.isOnNet = true;
         }
@@ -365,8 +406,9 @@ window.MinigamePlugins['hot_zone'] = {
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) this._retired = true;
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const data = window.MinigameManager.resultData.find(d => d.id === userId);
+            const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
                 data.isRetired = true;
                 data.scoreValue = -1; 
@@ -430,9 +472,9 @@ window.MinigamePlugins['hot_zone'] = {
     },
 
     // コア連携用インターフェース
-    getScoreValue: function() { return this.myScore; },
-    getScoreString: function() { return `${this.myScore} pt`; },
-    getStatusString: function() { return ""; }
+    getScoreValue: function() { return this._isMyRetired() ? -1 : this.myScore; },
+    getScoreString: function() { return this._isMyRetired() ? "リタイア" : `${this.myScore} pt`; },
+    getStatusString: function() { return this._isMyRetired() ? "リタイア" : (this.isPlaying ? "プレイ中" : "終了"); }
 };
 
 

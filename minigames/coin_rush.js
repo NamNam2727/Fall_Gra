@@ -26,23 +26,50 @@ window.MinigamePlugins['coin_rush'] = {
     
     coinUI: null,
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Coin Rush] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.canGet = false;
         this.coins = {};
+        this.coinClaims = {};
         this.effects = [];
         this.myScore = 0;
+        this.coinClaims = {}; // coinId -> { userId, timestamp } 二重取り競合解決用
+        this._lastFallPenaltyAt = 0;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
 
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (typeof player !== 'undefined' && player.position.y < -20) {
-                this.handleFallPenalty();
-            } else {
-                this.originalExecuteRetire.call(window.MinigameManager);
+            // main.js が落下時に立てるフラグで判定する（無ければ本当のリタイア）
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (this._canFallPenalty()) this.handleFallPenalty();
+                return;
             }
+            this.originalExecuteRetire.call(window.MinigameManager);
         };
 
         this.createMaterials();
@@ -94,8 +121,9 @@ window.MinigamePlugins['coin_rush'] = {
             let timeStr = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
             if (window.MinigameUI) window.MinigameUI.updateTimer(timeStr);
 
-            if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
-                if (player.position.y < -25) {
+            if (this._canFallPenalty() && typeof player !== 'undefined' && player) {
+                // main.js のリスポーン(-30)より手前で検知し、高速落下でも飛ばさない
+                if (player.position.y < -20) {
                     this.handleFallPenalty();
                 }
             }
@@ -114,7 +142,7 @@ window.MinigamePlugins['coin_rush'] = {
             coin.position.y = coin.userData.baseY + Math.sin(elapsedTime * 2 + coin.userData.randomOffset) * 0.5;
             coin.rotation.y = rotY;
 
-            if (this.canGet && !window.isSpectatorMode && typeof player !== 'undefined' && player) {
+            if (this.canGet && this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() && typeof player !== 'undefined' && player) {
                 const dist = player.position.distanceTo(coin.position);
                 if (dist < 3.0) { 
                     this.pickupCoin(id);
@@ -151,41 +179,81 @@ window.MinigamePlugins['coin_rush'] = {
     },
 
     pickupCoin: function(id) {
-        if (this.coins[id]) {
+        if (!this.isPlaying || window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
+        if (this.coins[id] && !this.coinClaims[id]) {
             let coin = this.coins[id];
             this.startGetEffect(coin, typeof player !== 'undefined' ? player : null);
             delete this.coins[id];
-            
+
+            const myId = this._myId();
+            const ts = Date.now();
+            this.coinClaims[id] = { userId: myId, timestamp: ts };
             this.myScore++;
             this.updateScoreUI();
-            
-            const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
-            
+
             if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
                 window.MultiplayerManager.sendData({
                     type: 'mg_plugin_sync',
-                    data: { action: 'get_coin', id: id, userId: myId }
-                });
-                
-                window.MultiplayerManager.sendData({
-                    type: 'mg_update_score',
-                    userId: myId,
-                    scoreValue: this.myScore,
-                    scoreText: `${this.myScore}枚`,
-                    statusText: "",
-                    isRetired: false
+                    data: { action: 'get_coin', id: id, userId: myId, timestamp: ts }
                 });
             }
+            this.syncMyScore();
+        }
+    },
+
+    // スコア同期（リタイア済み・不参加・観戦では送らない）
+    syncMyScore: function() {
+        if (!this._canSyncScore()) return;
+        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            window.MultiplayerManager.sendData({
+                type: 'mg_update_score',
+                userId: this._myId(),
+                scoreValue: this.myScore,
+                scoreText: `${this.myScore}枚`,
+                statusText: "",
+                isRetired: this._isMyRetired()
+            });
         }
     },
 
     handleNetwork: function(data) {
         if (data.action === 'get_coin') {
+            const senderId = String(data.userId);
+            const ts = (typeof data.timestamp === 'number') ? data.timestamp : Date.now();
+            const existing = this.coinClaims[data.id];
+            if (existing && existing.userId === senderId) return; // 重複通知
+            if (existing) {
+                // 二重取り競合: 早い主張が勝ち、同時刻はIDの小さい方が勝つ
+                const senderWins = ts < existing.timestamp ||
+                    (ts === existing.timestamp && senderId < existing.userId);
+                if (!senderWins) {
+                    // 自分が勝者なら主張を再送して敗者側のスコアを訂正させる
+                    if (existing.userId === this._myId() &&
+                        window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+                        window.MultiplayerManager.sendData({
+                            type: 'mg_plugin_sync',
+                            data: { action: 'get_coin', id: data.id, userId: existing.userId, timestamp: existing.timestamp }
+                        });
+                    }
+                    return;
+                }
+                if (existing.userId === this._myId()) {
+                    // 自分が敗者: 取り消して訂正スコアを送る
+                    this.myScore = Math.max(0, this.myScore - 1);
+                    this.updateScoreUI();
+                    this.coinClaims[data.id] = { userId: senderId, timestamp: ts };
+                    this.syncMyScore();
+                    return;
+                }
+                this.coinClaims[data.id] = { userId: senderId, timestamp: ts };
+                return;
+            }
+            this.coinClaims[data.id] = { userId: senderId, timestamp: ts };
             if (this.coins[data.id]) {
                 let coin = this.coins[data.id];
                 let targetMesh = null;
-                if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers[data.userId]) {
-                    targetMesh = window.MultiplayerManager.otherPlayers[data.userId].mesh;
+                if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers[senderId]) {
+                    targetMesh = window.MultiplayerManager.otherPlayers[senderId].mesh;
                 }
                 this.startGetEffect(coin, targetMesh);
                 delete this.coins[data.id];
@@ -211,6 +279,9 @@ window.MinigamePlugins['coin_rush'] = {
     },
 
     handleFallPenalty: function() {
+        if (!this._canFallPenalty()) return;
+        if (Date.now() - this._lastFallPenaltyAt < 1000) return;
+        this._lastFallPenaltyAt = Date.now();
         if (typeof window.addLog === 'function') {
             window.addLog('<span style="color:#ffaa00;">落下ペナルティ！コインが半分になった！</span>', 'sys');
         }
@@ -226,30 +297,20 @@ window.MinigamePlugins['coin_rush'] = {
             }
         }
 
-        window.isJumping = true; 
-        window.verticalVelocity = 0;
+        if (typeof window.setIsJumping === 'function') window.setIsJumping(true); 
+        if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
         
-        const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
-        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
-            window.MultiplayerManager.sendData({
-                type: 'mg_update_score',
-                userId: myId,
-                scoreValue: this.myScore,
-                scoreText: `${this.myScore}枚`,
-                statusText: "",
-                isRetired: false
-            });
-        }
+        this.syncMyScore();
     },
 
     finishGame: function() {
         if (!this.isPlaying) return;
         this.isPlaying = false;
 
-        const myId = (window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local';
+        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const myData = window.MinigameManager.resultData.find(d => d.id === myId);
-            if (myData && !myData.isRetired) {
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === String(myId));
+            if (myData && !myData.isRetired && this._isParticipant() && !window.isSpectatorMode) {
                 myData.scoreValue = this.myScore;
                 myData.scoreText = `${this.myScore}枚`;
             }
@@ -261,8 +322,9 @@ window.MinigamePlugins['coin_rush'] = {
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) this._retired = true;
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const data = window.MinigameManager.resultData.find(d => d.id === userId);
+            const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
                 data.isRetired = true;
                 data.scoreValue = -1; 
@@ -316,6 +378,11 @@ window.MinigamePlugins['coin_rush'] = {
             this.coinUI = null;
         }
     },
+
+    // コア連携用インターフェース（リタイア時はペナルティ値を返す）
+    getScoreValue: function() { return this._isMyRetired() ? -1 : this.myScore; },
+    getScoreString: function() { return this._isMyRetired() ? "" : `${this.myScore}枚`; },
+    getStatusString: function() { return this._isMyRetired() ? "リタイア" : (this.isPlaying ? "プレイ中" : "終了"); },
 
     createUI: function() {
         this.coinUI = document.createElement('div');

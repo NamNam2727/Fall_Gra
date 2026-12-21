@@ -12,6 +12,9 @@
     let origOpenSelector = null;
     let origUseItem = null;
     let origUpdateSlotUI = null;
+    let savedSpectatorMode = null; // デバッグ開始前の観戦状態（終了時に復元する）
+    let brushEquipped = false;     // ブラシをスロットに入れているか
+    let savedCanPickup = true;     // ブラシ装備前の canPickup
 
     function initDebugSystem() {
         if (isDebugInit) return;
@@ -29,39 +32,81 @@
     // ==========================================
     // 1. デバッグモードのON/OFF切り替えと半透明化
     // ==========================================
+    // ミニゲーム側で観戦中かどうか（デバッグ終了時に観戦を解除してしまわないため）
+    function isMinigameSpectating() {
+        const mg = window.MinigameManager;
+        if (!mg || (mg.state !== 'PLAYING' && mg.state !== 'COUNTDOWN')) return false;
+        if (mg.myVote === false) return true;
+        if (Array.isArray(mg.resultData)) {
+            const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+            const myData = mg.resultData.find(d => String(d.id) === myId);
+            if (myData && myData.isRetired) return true;
+        }
+        return false;
+    }
+
     function toggleDebug(isOn) {
+        if (isOn === window._isDebugMapMode) return; // 二重ON/OFFで保存状態を上書きしない
+
+        let restoredSpectator = false;
+        const wasSpectatorBeforeDebug = !!savedSpectatorMode;
+        if (isOn) {
+            savedSpectatorMode = !!window.isSpectatorMode;
+        } else {
+            // 開始前の観戦状態に戻す。ミニゲーム観戦中ならそちらを優先する。
+            // ただしデバッグ中に観戦が終了していたら（現在false）それを尊重する
+            restoredSpectator = (!!savedSpectatorMode || isMinigameSpectating()) && !!window.isSpectatorMode;
+            savedSpectatorMode = null;
+        }
         window._isDebugMapMode = isOn;
-        window.isSpectatorMode = isOn; // 重力と壁判定を無視して浮遊可能に
-        
+        window.isSpectatorMode = isOn ? true : restoredSpectator; // 重力と壁判定を無視して浮遊可能に
+
         if (typeof player !== 'undefined' && player) {
             player.traverse(c => {
-                if (c.isMesh) {
-                    if (isOn) {
-                        if (c.userData.origOpacity === undefined) {
-                            c.userData.origOpacity = c.material.opacity;
-                            c.userData.origTransparent = c.material.transparent;
+                if (c.isMesh && c.material) {
+                    const mats = Array.isArray(c.material) ? c.material : [c.material];
+                    mats.forEach(m => {
+                        if (isOn) {
+                            if (m.userData._dbgOrigOpacity === undefined) {
+                                m.userData._dbgOrigOpacity = m.opacity;
+                                m.userData._dbgOrigTransparent = m.transparent;
+                            }
+                            m.transparent = true;
+                            m.opacity = 0.4;
+                        } else if (restoredSpectator) {
+                            m.transparent = true; // 観戦継続中は半透明のまま
+                            m.opacity = 0.4;
+                            delete m.userData._dbgOrigOpacity;
+                            delete m.userData._dbgOrigTransparent;
+                        } else if (wasSpectatorBeforeDebug) {
+                            // 開始時点で観戦の半透明だった分は、観戦終了に合わせて不透明に戻す
+                            m.opacity = 1;
+                            m.transparent = false;
+                            delete m.userData._dbgOrigOpacity;
+                            delete m.userData._dbgOrigTransparent;
+                        } else {
+                            if (m.userData._dbgOrigOpacity !== undefined) {
+                                m.opacity = m.userData._dbgOrigOpacity;
+                                m.transparent = m.userData._dbgOrigTransparent;
+                                delete m.userData._dbgOrigOpacity;
+                                delete m.userData._dbgOrigTransparent;
+                            }
                         }
-                        c.material.transparent = true;
-                        c.material.opacity = 0.4;
-                    } else {
-                        if (c.userData.origOpacity !== undefined) {
-                            c.material.opacity = c.userData.origOpacity;
-                            c.material.transparent = c.userData.origTransparent;
-                        }
-                    }
+                        m.needsUpdate = true;
+                    });
                 }
             });
-            
+
             if (isOn) {
                 if (typeof verticalVelocity !== 'undefined') verticalVelocity = 0;
                 if (typeof isJumping !== 'undefined') isJumping = false;
-            } else {
+            } else if (!restoredSpectator) {
                 if (typeof isJumping !== 'undefined') isJumping = true; // OFF時は自然落下
             }
         }
-        
+
         if (typeof window.toggleSpectatorUI === 'function') {
-            window.toggleSpectatorUI(isOn);
+            window.toggleSpectatorUI(isOn ? true : restoredSpectator);
         }
         
         const mapBtn = document.getElementById('map-change-btn');
@@ -174,6 +219,64 @@
     }
 
     // ==========================================
+    // マップエクスポート（クリップボードコピー）
+    // ==========================================
+    function buildMapExportText() {
+        const rawData = window.MapGenerator ? window.MapGenerator.rawMapData : null;
+        if (!Array.isArray(rawData) || rawData.length === 0) return null;
+        let str = "[\n";
+        for (let i = 0; i < rawData.length; i++) {
+            if (!Array.isArray(rawData[i])) return null;
+            str += "  [" + rawData[i].join(", ") + "],\n";
+        }
+        return str.replace(/,\n$/, "\n") + "]";
+    }
+
+    function copyViaExecCommand(text) {
+        const textArea = document.createElement("textarea");
+        textArea.value = text;
+        textArea.setAttribute('readonly', '');
+        // 画面外・不可視でも選択できるようにする（user-select:none の影響も避ける）
+        textArea.style.cssText = 'position:fixed; top:0; left:0; width:2em; height:2em; padding:0; border:none; outline:none; box-shadow:none; background:transparent; color:transparent; font-size:16px; -webkit-user-select:text; user-select:text;';
+        document.body.appendChild(textArea);
+        let ok = false;
+        try {
+            textArea.focus();
+            textArea.select();
+            textArea.setSelectionRange(0, text.length);
+            ok = document.execCommand('copy') === true; // 戻り値で成功判定する
+        } catch (e) {
+            ok = false;
+        }
+        document.body.removeChild(textArea);
+        return ok;
+    }
+
+    function copyTextToClipboard(text) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            return navigator.clipboard.writeText(text)
+                .then(() => true)
+                .catch(() => copyViaExecCommand(text));
+        }
+        return Promise.resolve(copyViaExecCommand(text));
+    }
+
+    // 成功/失敗をログに出し、Promise<boolean> を返す
+    function exportMapToClipboard() {
+        const text = buildMapExportText();
+        const logResult = (ok) => {
+            if (typeof window.addLog === 'function') {
+                window.addLog(ok
+                    ? '<span style="color:#00ff00;">クリップボードにエクスポートしました！</span>'
+                    : '<span style="color:#ff0000;">コピーに失敗しました。</span>', 'sys');
+            }
+            return ok;
+        };
+        if (!text) return Promise.resolve(logResult(false));
+        return copyTextToClipboard(text).then(logResult).catch(() => logResult(false));
+    }
+
+    // ==========================================
     // 2. マップエクスポート / インポート ウィンドウ
     // ==========================================
     function initDebugMapWindow() {
@@ -211,25 +314,9 @@
         });
         
         document.getElementById('dbg-btn-export').addEventListener('click', () => {
-            let rawData = window.MapGenerator.rawMapData;
-            let str = "[\n";
-            rawData.forEach(row => {
-                str += "  [" + row.join(", ") + "],\n";
+            exportMapToClipboard().then(ok => {
+                if (ok) win.style.display = 'none'; // 失敗時は開いたままにして再試行できるようにする
             });
-            str = str.replace(/,\\n$/, "\\n") + "]";
-            
-            const textArea = document.createElement("textarea");
-            textArea.value = str;
-            document.body.appendChild(textArea);
-            textArea.select();
-            try {
-                document.execCommand('copy');
-                window.addLog('<span style="color:#00ff00;">クリップボードにエクスポートしました！</span>', 'sys');
-            } catch(e) {
-                window.addLog('<span style="color:#ff0000;">コピーに失敗しました。</span>', 'sys');
-            }
-            document.body.removeChild(textArea);
-            win.style.display = 'none';
         });
         
         document.getElementById('dbg-btn-import').addEventListener('click', () => {
@@ -273,6 +360,11 @@
     function hookChatSystem() {
         const origSend = window.sendChatMessage;
         window.sendChatMessage = function(text) {
+            const trimmedText = typeof text === 'string' ? text.trim() : text;
+            if (window._isDebugMapMode && trimmedText === 'export') {
+                exportMapToClipboard();
+                return; // チャットとしては送信しない
+            }
             if (text === '/dbg_map') {
                 toggleDebug(true);
                 window.addLog('<span style="color:#00ff00; font-weight:bold;">[DEBUG] マップ制作モード: ON</span>', 'sys');
@@ -280,19 +372,43 @@
             }
             if (text === '/dbg_off') {
                 toggleDebug(false);
-                window.ItemSystem.mySlotItem = null;
-                window.ItemSystem.canPickup = true;
+                // ブラシを入れていた時だけスロットを空にする（通常アイテムは消さない）
+                if (window.ItemSystem && (brushEquipped || window.ItemSystem.mySlotItem === 'debug_brush')) {
+                    if (window.ItemSystem.mySlotItem === 'debug_brush' || !window.ItemSystem.mySlotItem) {
+                        window.ItemSystem.mySlotItem = null;
+                        window.ItemSystem.canPickup = savedCanPickup;
+                    }
+                    brushEquipped = false;
+                    if (typeof window.ItemSystem.updateSlotUI === 'function') {
+                        window.ItemSystem.updateSlotUI();
+                    }
+                }
                 window.addLog('<span style="color:#ffaa00; font-weight:bold;">[DEBUG] マップ制作モード: OFF</span>', 'sys');
                 return;
             }
-            if (window._isDebugMapMode && !isNaN(text) && text.trim() !== '') {
-                currentBrush = parseInt(text, 10);
-                window.ItemSystem.mySlotItem = 'debug_brush';
-                window.ItemSystem.canPickup = false;
-                window.addLog(`<span style="color:#00ffff;">[DEBUG] ブラシを [${currentBrush}] に設定しました</span>`, 'sys');
-                if (window.ItemSystem && typeof window.ItemSystem.updateSlotUI === 'function') {
-                    window.ItemSystem.updateSlotUI();
+            if (window._isDebugMapMode && /^[+-]?\d+$/.test(trimmedText)) {
+                const brushValue = parseInt(trimmedText, 10);
+                if (!Number.isSafeInteger(brushValue)) {
+                    window.addLog('<span style="color:#ff0000;">[DEBUG] ブラシの数値が大きすぎます</span>', 'sys');
+                    return;
                 }
+                currentBrush = brushValue;
+                if (window.ItemSystem) {
+                    if (!brushEquipped) {
+                        savedCanPickup = window.ItemSystem.canPickup;
+                        brushEquipped = true;
+                    }
+                    window.ItemSystem.mySlotItem = 'debug_brush';
+                    window.ItemSystem.canPickup = false;
+                    if (typeof window.ItemSystem.updateSlotUI === 'function') {
+                        window.ItemSystem.updateSlotUI();
+                    }
+                }
+                window.addLog(`<span style="color:#00ffff;">[DEBUG] ブラシを [${currentBrush}] に設定しました</span>`, 'sys');
+                return;
+            }
+            if (window._isDebugMapMode && /^[+-]?(\d+\.\d*|\.\d+)$/.test(trimmedText)) {
+                window.addLog('<span style="color:#ff0000;">[DEBUG] ブラシは整数で指定してください</span>', 'sys');
                 return;
             }
             if (origSend) origSend.call(window, text);

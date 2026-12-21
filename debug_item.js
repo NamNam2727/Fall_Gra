@@ -15,6 +15,7 @@
         
         hookChatSystem();
         hookUseItem();
+        hookSlotUIRefill();
         
         console.log("[Debug Item] Initialized. Type '/dbg_item' in chat for item list.");
     }
@@ -75,9 +76,10 @@
             // デバッグオフコマンド (debug_map.js との連携)
             if (trimmedText === '/dbg_off') {
                 if (window._isDebugItemMode) {
+                    const infiniteItem = window._debugInfiniteItem;
                     window._isDebugItemMode = false;
                     window._debugInfiniteItem = null;
-                    if (window.ItemSystem) {
+                    if (window.ItemSystem && window.ItemSystem.mySlotItem === infiniteItem) {
                         window.ItemSystem.mySlotItem = null;
                         window.ItemSystem.updateSlotUI();
                     }
@@ -105,6 +107,10 @@
         const origUseItem = window.ItemSystem.useItem;
         
         window.ItemSystem.useItem = function() {
+            // スロットが空のまま初期化されていたら、先に補充してから使う
+            if (window._isDebugItemMode && window._debugInfiniteItem && !this.mySlotItem && !this.isCoolingDown) {
+                this.mySlotItem = window._debugInfiniteItem;
+            }
             const wasCoolingDown = this.isCoolingDown;
             const targetItem = this.mySlotItem;
             
@@ -118,6 +124,30 @@
                     this.mySlotItem = window._debugInfiniteItem;
                     this.updateSlotUI();
                 }
+            }
+        };
+    }
+
+    // ==========================================
+    // 3. スロットUI更新のフック (外部初期化後の補充)
+    // ==========================================
+    function hookSlotUIRefill() {
+        if (!window.ItemSystem || !window.ItemSystem.updateSlotUI) return;
+
+        const origUpdateSlotUI = window.ItemSystem.updateSlotUI;
+
+        window.ItemSystem.updateSlotUI = function() {
+            origUpdateSlotUI.call(this);
+
+            // 無限モード中にスロットが空になっていたら補充する
+            // （clearAllItems やリタイア処理などの外部初期化対策。
+            //   ブラシや王冠など別のものが入っている時は上書きしない）
+            if (window._isDebugItemMode && window._debugInfiniteItem && !this.mySlotItem) {
+                this.mySlotItem = window._debugInfiniteItem;
+                if (!this.isCoolingDown) {
+                    origUpdateSlotUI.call(this);
+                }
+                // クールダウン中はタイマー表示を壊さないようUI更新はしない
             }
         };
     }

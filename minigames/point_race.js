@@ -34,9 +34,31 @@ window.MinigamePlugins['point_race'] = {
     originalExecuteRetire: null,
     originalReplyMyScore: null,
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Point Race] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
@@ -55,11 +77,13 @@ window.MinigamePlugins['point_race'] = {
         // 1. 落下フック
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (typeof player !== 'undefined' && player.position.y < -20) {
-                this.handleFallPenalty();
-            } else {
-                this.originalExecuteRetire.call(window.MinigameManager);
+            // main.js が落下時に立てるフラグで判定する（無ければ本当のリタイア）
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (this._canFallPenalty()) this.handleFallPenalty();
+                return;
             }
+            this.originalExecuteRetire.call(window.MinigameManager);
         };
 
         // 2. スコア同期のフック（コア側からの要請時）
@@ -69,6 +93,7 @@ window.MinigamePlugins['point_race'] = {
                 if (this.state !== 'PLAYING') return;
                 
                 const myData = this.resultData.find(d => String(d.id) === myId);
+                if (!myData || (window.isSpectatorMode && !myData.isRetired)) return;
                 let cVal = 0, cText = "", cStatus = "";
 
                 if (myData && myData.isRetired) {
@@ -253,12 +278,27 @@ window.MinigamePlugins['point_race'] = {
     // ==========================================
     // 3. ゲームループと判定
     // ==========================================
+    // 準備処理（途中入室・遅延開始でも旗が見えるよう start/update どちらからでも呼べる）
+    prepare: function() {
+        if (this.isPrepared) return true;
+        if (!window.MinigameManager || !(window.MinigameManager.targetStartTime > 0)) return false;
+        this.isPrepared = true;
+        this.collectValidFloors();
+        this.generateCheckpoints(window.MinigameManager.targetStartTime);
+        this.createCheckpointMesh();
+        this.createGuideArrow();
+        this.createUI();
+        this.updateCheckpointVisual(); // 生成直後に現在の旗を表示する
+        return true;
+    },
+
     start: function() {
         console.log("[Point Race] Game Started!");
         this.isPlaying = true;
         this.remainTime = this.timeLimit * 60;
-        
+
         this.currentCheckpointIndex = 0;
+        this.prepare();
         this.updateCheckpointVisual();
         
         if (typeof window.addLog === 'function') {
@@ -268,14 +308,7 @@ window.MinigamePlugins['point_race'] = {
 
     update: function(delta) {
         if (!this.isPrepared) {
-            if (window.MinigameManager && window.MinigameManager.targetStartTime > 0) {
-                this.isPrepared = true;
-                this.collectValidFloors();
-                this.generateCheckpoints(window.MinigameManager.targetStartTime);
-                this.createCheckpointMesh();
-                this.createGuideArrow();
-                this.createUI();
-            }
+            this.prepare();
             return;
         }
 
@@ -293,9 +326,9 @@ window.MinigamePlugins['point_race'] = {
         let timeStr = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
         if (window.MinigameUI) window.MinigameUI.updateTimer(timeStr);
 
-        // 落下をコアのリタイア判定（-30）より手前で検知
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
-            if (player.position.y < -25) {
+        // 落下を main.js のリスポーン(-30)より手前(-20)で検知（観戦・不参加・リタイア済みでは発動しない）
+        if (this._canFallPenalty() && typeof player !== 'undefined' && player) {
+            if (player.position.y < -20) {
                 this.handleFallPenalty();
             }
         }
@@ -341,7 +374,7 @@ window.MinigamePlugins['point_race'] = {
         // ====================================================
         // ★ チェックポイントの通過判定と矢印ガイドの更新
         // ====================================================
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
+        if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() && typeof player !== 'undefined' && player) {
             let targetPos = this.checkpointSequence[this.currentCheckpointIndex];
             
             if (targetPos) {
@@ -404,7 +437,7 @@ window.MinigamePlugins['point_race'] = {
                 }
             }
             // メンバーリストUIの直接更新
-            const statusEl = document.getElementById('member-score-' + data.userId);
+            const statusEl = document.getElementById('member-score-' + String(data.userId));
             if (statusEl) {
                 statusEl.innerText = data.text;
                 statusEl.style.color = '#00ffcc';
@@ -416,7 +449,8 @@ window.MinigamePlugins['point_race'] = {
     },
 
     syncMyScoreToManager: function(statusText = "") {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        if (!this._canSyncScore()) return;
+        const myId = this._myId();
         let cText = `${this.myScore} pt`;
         
         if (window.MinigameManager && window.MinigameManager.resultData) {
@@ -446,7 +480,7 @@ window.MinigamePlugins['point_race'] = {
                 scoreValue: this.myScore,
                 scoreText: cText,
                 statusText: statusText,
-                isRetired: false
+                isRetired: this._isMyRetired()
             });
         }
         
@@ -549,6 +583,7 @@ window.MinigamePlugins['point_race'] = {
     },
 
     handleFallPenalty: function() {
+        if (!this._canFallPenalty()) return;
         if (this.isRespawning) return;
         this.isRespawning = true;
         this.respawnTimer = 3.0; 
@@ -567,8 +602,8 @@ window.MinigamePlugins['point_race'] = {
             } else {
                 player.position.set(0, 20, 0); 
             }
-            window.verticalVelocity = 0;
-            window.isJumping = true; 
+            if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
+            if (typeof window.setIsJumping === 'function') window.setIsJumping(true); 
             if (window.ItemSystem) window.ItemSystem.isOnNet = true;
         }
 
@@ -588,6 +623,7 @@ window.MinigamePlugins['point_race'] = {
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) this._retired = true;
         if (window.MinigameManager && window.MinigameManager.resultData) {
             const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
@@ -642,7 +678,7 @@ window.MinigamePlugins['point_race'] = {
     },
 
     // コア連携用インターフェース
-    getScoreValue: function() { return this.myScore; },
-    getScoreString: function() { return `${this.myScore} pt`; },
-    getStatusString: function() { return ""; }
+    getScoreValue: function() { return this._isMyRetired() ? -1 : this.myScore; },
+    getScoreString: function() { return this._isMyRetired() ? "リタイア" : `${this.myScore} pt`; },
+    getStatusString: function() { return this._isMyRetired() ? "リタイア" : (this.isPlaying ? "プレイ中" : "終了"); }
 };

@@ -8,8 +8,12 @@ window.HTP_Basic = {
     stick: null, arrow: null, fingerMove: null,
     jumpBtn: null, fingerJump: null,
     hasJumpedInCycle: false,
+    scenarioOffset: 0, phaseResetPending: true,
 
     init: function(container, htpManager) {
+        this.currentMode = 'move'; // 再訪時も移動パネルから始める
+        this.hasJumpedInCycle = false;
+        this.phaseResetPending = true;
         // 1つのデモエリアを共有し、説明文(パネル)だけを切り替える構造
         container.innerHTML = `
             <div class="htp-demo-area">
@@ -31,7 +35,7 @@ window.HTP_Basic = {
                 <div class="htp-desc-area">
                     <div class="htp-desc-title">移動とカメラ</div>
                     <div>
-                        画面の左側をドラッグ（指でなぞる）すると、ジョイスティックが現れます。<br>
+                        画面の好きな場所をドラッグ（指でなぞる）すると、その場所にジョイスティックが現れます。<br>
                         動かしたい方向へ指をスライドさせると、キャラクターがその方向へ進みます。<br><br>
                         <span style="color:#ffcc00; font-weight:bold;">※カメラは自動で背後を追いかけるため、手動での視点操作は不要です！</span>
                     </div>
@@ -88,9 +92,12 @@ window.HTP_Basic = {
     },
 
     resetScenarioState: function(htpManager) {
-        htpManager.demo.context.moveVector.set(0, 0);
-        htpManager.demo.context.cameraAngle = 0;
-        htpManager.demo.context.currentFacingAngle = Math.PI;
+        this.phaseResetPending = true; // 次フレームからシナリオを最初から再生する
+        if (htpManager.demo.context) {
+            htpManager.demo.context.moveVector.set(0, 0);
+            htpManager.demo.context.cameraAngle = 0;
+            htpManager.demo.context.currentFacingAngle = Math.PI;
+        }
         this.hasJumpedInCycle = false;
         
         // スティック位置のリセット
@@ -103,10 +110,12 @@ window.HTP_Basic = {
     },
 
     updateScenario: function(time, delta, demo) {
+        if (this.phaseResetPending) { this.scenarioOffset = time; this.phaseResetPending = false; }
+        const localTime = time - this.scenarioOffset;
         if (this.currentMode === 'move') {
-            this.updateMoveScenario(time, delta, demo);
+            this.updateMoveScenario(localTime, delta, demo);
         } else {
-            this.updateJumpScenario(time, delta, demo);
+            this.updateJumpScenario(localTime, delta, demo);
         }
     },
 
@@ -263,6 +272,9 @@ window.HTP_Basic = {
     },
 
     cleanup: function(htpManager) {
+        this.currentMode = 'move';
+        this.hasJumpedInCycle = false;
+        this.phaseResetPending = true;
         this.stick = null; 
         this.arrow = null; 
         this.fingerMove = null;

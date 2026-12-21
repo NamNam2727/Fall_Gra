@@ -10,30 +10,22 @@
     // 読み込むスクリプトのリスト
     const coreScripts = [
         'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js',
-        'globals.js',
-        'ui.js',
-        'chat_system.js',
+        'base.js',                 // globals + ui + chat_system
         'minigame_list.js',
-        'minigame_sync.js',
-        'minigame_flow.js',
-        'minigame_core.js',
-        'minigame_ui.js',
-        'how_to_play.js',
-        'map_list.js',             // ★ 追加: マップリスト
-        'maps/map_default.js',     // ★ 追加: 初期マップデータ
-        'mapGenerator.js',
-        'map_manager.js',          // ★ 追加: マップマネージャー
-        'player.js',
-        'input.js',
-        'item_system.js',
-        'item_effects.js',
-        'multiplayer.js',
-        'main.js',
+        'minigame_system.js',      // minigame_sync + flow + core + ui + how_to_play
+        'map_list.js',
+        'maps/map_default.js',
+        'world.js',                // mapGenerator + map_manager + player + input + item_system + item_effects + multiplayer + main
         'debug_map.js',
         'debug_item.js'
     ];
 
     let loadedCount = 0;
+    let startGameDone = false;
+
+    // 読込に失敗してもゲーム本体は起動できる任意スクリプト。
+    // これ以外 (必須) が失敗したら起動を止めてエラー表示する (A13)
+    const optionalScripts = ['debug_map.js', 'debug_item.js'];
 
     // ==========================================
     // ローディングUIの作成と表示
@@ -66,6 +58,19 @@
     loadingScreen.appendChild(panel);
     document.body.appendChild(loadingScreen);
 
+    // エラー表示: innerHTML += は既存DOM (イベントリスナー含む) を壊すため使わない (A13)
+    function showLoaderError(message) {
+        console.error(message);
+        title.innerText = 'Error';
+        progressText.innerText = message;
+        const errDiv = document.createElement('div');
+        errDiv.style.cssText = 'color:#ff6666; font-weight:bold; margin-top:15px; font-size:14px; text-align:center; word-break:break-all;';
+        errDiv.textContent = message;
+        panel.appendChild(errDiv);
+        // ローディング画面は消さずに残す (エラーが見える状態で停止)
+        loadingScreen.style.opacity = '1';
+    }
+
     // ==========================================
     // スクリプトの読み込み処理
     // ==========================================
@@ -79,20 +84,33 @@
             script.src = baseURL + src + '?v=' + new Date().getTime(); 
         }
         
+        let settled = false;
         script.onload = () => {
+            if (settled) return;
+            settled = true;
             console.log(`Loaded: ${src}`);
-            if (typeof callback === 'function') callback();
+            // callback には成否を渡す。引数を見ない既存の呼び出し側は従来どおり動く
+            if (typeof callback === 'function') callback(true);
         };
         script.onerror = () => {
+            if (settled) return;
+            settled = true;
             console.error(`Failed to load: ${src}`);
-            if (typeof callback === 'function') callback();
+            if (typeof callback === 'function') callback(false);
         };
         document.head.appendChild(script);
     };
 
     function loadNext() {
         if (loadedCount < coreScripts.length) {
-            window.loadGameScript(coreScripts[loadedCount], () => {
+            const src = coreScripts[loadedCount];
+            window.loadGameScript(src, (success) => {
+                if (!success && optionalScripts.indexOf(src) === -1) {
+                    // 必須スクリプトの失敗時は続行せず停止して表示する (A13)
+                    showLoaderError(`必須スクリプトの読み込みに失敗しました: ${src}。通信環境を確認して再読み込みしてください。`);
+                    return;
+                }
+                if (!success) console.warn(`Optional script failed, continuing: ${src}`);
                 loadedCount++;
                 const percentage = Math.floor((loadedCount / coreScripts.length) * 100);
                 barFill.style.width = percentage + '%';
@@ -106,28 +124,53 @@
     }
 
     function startGame() {
+        if (startGameDone) return; // 二重初期化防止
+        startGameDone = true;
         try {
-            if (typeof window.animate !== 'function' && typeof animate !== 'function') {
-                const errMsg = 'Error: main.js の初期化関数(animate)が見つかりません。';
-                console.error(errMsg);
-                document.body.innerHTML += `<div style="color:red; font-weight:bold; position:absolute; z-index:9999; top:10px; left:10px; background:rgba(255,255,255,0.9); padding:10px; border-radius:5px;\">${errMsg}</div>`;
+            const requiredInits = [
+                ['animate', typeof window.animate === 'function' ? window.animate : (typeof animate === 'function' ? animate : null)],
+                ['initUI', typeof window.initUI === 'function' ? window.initUI : (typeof initUI === 'function' ? initUI : null)],
+                ['initChatSystem', typeof window.initChatSystem === 'function' ? window.initChatSystem : (typeof initChatSystem === 'function' ? initChatSystem : null)],
+                ['initThreeJS', typeof window.initThreeJS === 'function' ? window.initThreeJS : (typeof initThreeJS === 'function' ? initThreeJS : null)],
+                ['setupInputs', typeof window.setupInputs === 'function' ? window.setupInputs : (typeof setupInputs === 'function' ? setupInputs : null)]
+            ];
+            const missing = requiredInits.filter((entry) => !entry[1]).map((entry) => entry[0]);
+            if (missing.length > 0) {
+                showLoaderError('Error: 初期化関数が見つかりません: ' + missing.join(', '));
                 return;
             }
+            const initFuncs = {};
+            requiredInits.forEach((entry) => { initFuncs[entry[0]] = entry[1]; });
 
-            if (typeof window.initUI === 'function') window.initUI();
-            else if (typeof initUI === 'function') initUI();
-            
-            if (typeof window.initChatSystem === 'function') window.initChatSystem();
-            else if (typeof initChatSystem === 'function') initChatSystem();
-            
-            if (typeof window.initThreeJS === 'function') window.initThreeJS();
-            else if (typeof initThreeJS === 'function') initThreeJS();
-            
-            if (typeof window.setupInputs === 'function') window.setupInputs();
-            else if (typeof setupInputs === 'function') setupInputs();
+            initFuncs.initUI();
+            initFuncs.initChatSystem();
+            initFuncs.initThreeJS();
+            initFuncs.setupInputs();
 
-            const animFunc = typeof window.animate === 'function' ? window.animate : animate;
-            requestAnimationFrame(animFunc);
+            // マップ・アイテム系は setTimeout 頼みにせず、ここで明示的に初期化する (A7)。
+            // 順序: ui-layer / item-slot 生成 (initUI) と scene 生成 (initThreeJS) の後。
+            if (window.MapManager && typeof window.MapManager.initUI === 'function') {
+                window.MapManager.initUI();
+            } else {
+                console.warn('MapManager.initUI が見つかりません。マップ変更UIは無効です。');
+            }
+            // アイテム系の初期化入口 (item_system.js が定義。無ければ個別に呼ぶ)
+            if (typeof window.initItemSystem === 'function') {
+                window.initItemSystem();
+            } else {
+                if (window.ItemEffects && typeof window.ItemEffects.init === 'function') {
+                    window.ItemEffects.init();
+                }
+                if (window.ItemSystem && typeof window.ItemSystem.init === 'function') {
+                    window.ItemSystem.init();
+                }
+            }
+
+            // 受信メッセージのキュー配送を開始してよい状態になったことを知らせる (A6)。
+            // gravity_setup.js 側がこのフラグと window.onMultiplayerMessage の両方を見て配送する
+            window.__fallGraGameReady = true;
+
+            requestAnimationFrame(initFuncs.animate);
             
             loadingScreen.style.opacity = '0';
             setTimeout(() => {
@@ -137,8 +180,7 @@
             }, 500);
             
         } catch (e) {
-            document.body.innerHTML += `<div style="color:red; font-weight:bold; position:absolute; z-index:9999; top:60px; left:10px; background:rgba(255,255,255,0.9); padding:10px; border-radius:5px;\">起動エラー: ${e.message}</div>`;
-            console.error(e);
+            showLoaderError('起動エラー: ' + (e && e.message ? e.message : String(e)));
         }
     }
 

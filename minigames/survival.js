@@ -22,9 +22,32 @@ window.MinigamePlugins['survival'] = {
     colorYellow: new THREE.Color(0xffff44),
     colorRed: new THREE.Color(0xff4444),
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Survival] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
+        this._retireScoreValue = null;
         this.blocks = {};
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
 
@@ -113,13 +136,13 @@ window.MinigamePlugins['survival'] = {
                 let s = Math.floor(limitSec % 60);
                 let timeStr = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 
-                window.MinigameManager.resultData.forEach(data => {
-                    if (!data.isRetired) {
-                        data.scoreValue = limitSec; 
-                        data.scoreText = timeStr; // ★純粋な時間のみ
-                        data.statusText = "生存クリア"; // ★ステータス（2行目）
-                    }
-                });
+                // 他人のスコアは上書きしない（各自が自分の最終スコアを送信する）
+                const myData = window.MinigameManager.resultData.find(d => String(d.id) === this._myId());
+                if (myData && !myData.isRetired && this._isParticipant() && !window.isSpectatorMode) {
+                    myData.scoreValue = limitSec;
+                    myData.scoreText = timeStr; // ★純粋な時間のみ
+                    myData.statusText = "生存クリア"; // ★ステータス（2行目）
+                }
                 window.MinigameManager.endGame();
             }
             return;
@@ -132,7 +155,7 @@ window.MinigamePlugins['survival'] = {
 
         const now = Date.now();
 
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
+        if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() && typeof player !== 'undefined' && player) {
             this.checkPlayerStep(now);
         }
 
@@ -178,9 +201,11 @@ window.MinigamePlugins['survival'] = {
                     b.stepTime = nowTime;
                     
                     if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+                        // 端末時計の差に依存しないよう、開始からの経過時間で送る
+                        const baseTime = this.startTime || (window.MinigameManager && window.MinigameManager.targetStartTime) || nowTime;
                         window.MultiplayerManager.sendData({
                             type: 'mg_plugin_sync',
-                            data: { action: 'step', id: blockId, timestamp: nowTime }
+                            data: { action: 'step', id: blockId, elapsedMs: Math.max(0, nowTime - baseTime) }
                         });
                     }
                 }
@@ -192,16 +217,31 @@ window.MinigamePlugins['survival'] = {
         if (data.action === 'step') {
             let b = this.blocks[data.id];
             if (b) {
-                if (b.stepTime === null || data.timestamp < b.stepTime) {
-                    b.stepTime = data.timestamp;
+                const now = Date.now();
+                const baseTime = this.startTime || (window.MinigameManager && window.MinigameManager.targetStartTime) || now;
+                let candidate;
+                if (typeof data.elapsedMs === 'number') {
+                    const limitMs = this.timeLimit * 60 * 1000;
+                    candidate = baseTime + Math.min(Math.max(0, data.elapsedMs), limitMs);
+                } else if (typeof data.timestamp === 'number') {
+                    candidate = data.timestamp; // 旧形式互換
+                } else {
+                    return;
+                }
+                // 未来・遠い過去にずれた値は現在時刻の近傍へ丸める
+                candidate = Math.min(candidate, now);
+                candidate = Math.max(candidate, now - 3000);
+                if (b.stepTime === null || candidate < b.stepTime) {
+                    b.stepTime = candidate;
                 }
             }
         }
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) this._retired = true;
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const data = window.MinigameManager.resultData.find(d => d.id === userId);
+            const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
                 let survivedSeconds = 0;
                 if (this.startTime) {
@@ -216,7 +256,8 @@ window.MinigamePlugins['survival'] = {
                 let timeStr = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 
                 data.isRetired = true;
-                data.scoreValue = survivedSeconds; 
+                if (String(userId) === this._myId()) this._retireScoreValue = survivedSeconds;
+                data.scoreValue = survivedSeconds;
                 data.scoreText = timeStr; // ★時間のみを渡す。ステータスはUI側で「リタイア」になる
             }
         }
@@ -253,6 +294,25 @@ window.MinigamePlugins['survival'] = {
             this.originalMapMesh.visible = true;
             this.originalMapMesh = null;
         }
+    },
+
+    // コア連携用インターフェース（リタイア時は確定した生存時間を返す）
+    getScoreValue: function() {
+        if (this._isMyRetired() && this._retireScoreValue !== null) return this._retireScoreValue;
+        const limitSec = this.timeLimit * 60;
+        if (!this.startTime) return 0;
+        return Math.min(limitSec, Math.max(0, Math.floor((Date.now() - this.startTime) / 1000)));
+    },
+    getScoreString: function() {
+        const sec = this.getScoreValue();
+        let m = Math.floor(sec / 60);
+        let s = Math.floor(sec % 60);
+        return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+    },
+    getStatusString: function() {
+        if (this._isMyRetired()) return "リタイア";
+        if (this.isPlaying) return "生存中";
+        return this.remainTime <= 0 && this.startTime ? "生存クリア" : "終了";
     },
 
     createBlockMesh: function(px, pz, yB, c_center, c_pXpZ, c_mXpZ, c_pXmZ, c_mXmZ, isOdd, bs) {

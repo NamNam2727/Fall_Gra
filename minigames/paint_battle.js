@@ -45,9 +45,31 @@ window.MinigamePlugins['paint_battle'] = {
     originalExecuteRetire: null,
     originalReplyMyScore: null, // ★ コアのスコア同期関数を退避する変数
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Paint Battle] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
@@ -60,6 +82,10 @@ window.MinigamePlugins['paint_battle'] = {
         this.respawnTimer = 0;
         this.isRespawning = false;
         this.myScore = 0;
+        this.syncTimer = 0;
+        this._scoreSyncTimer = 0;
+        this._scoreSyncPending = false;
+        this._origMaxItems = null;
 
         // 色のネゴシエーション開始
         this.claimColor();
@@ -73,11 +99,13 @@ window.MinigamePlugins['paint_battle'] = {
         // 落下フック
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (typeof player !== 'undefined' && player.position.y < -20) {
-                this.handleFallPenalty();
-            } else {
-                this.originalExecuteRetire.call(window.MinigameManager);
+            // main.js が落下時に立てるフラグで判定する（無ければ本当のリタイア）
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (this._canFallPenalty()) this.handleFallPenalty();
+                return;
             }
+            this.originalExecuteRetire.call(window.MinigameManager);
         };
 
         // ★ メンバーリスト同期のフック（コアを変更せずにスコアを伝える）
@@ -89,6 +117,7 @@ window.MinigamePlugins['paint_battle'] = {
                 
                 const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
                 const myData = this.resultData.find(d => String(d.id) === myId);
+                if (!myData || (window.isSpectatorMode && !myData.isRetired)) return;
 
                 let cVal = 0, cText = "", cStatus = "";
 
@@ -132,10 +161,28 @@ window.MinigamePlugins['paint_battle'] = {
     // ==========================================
     // 1. 色のネゴシエーション
     // ==========================================
-    claimColor: function() {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+    // 参加者だけが色を主張する（観戦・不参加・リタイア済みは主張しない）
+    _canClaimColor: function() {
+        if (window.isSpectatorMode || this._isMyRetired()) return false;
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        if (this.isPlaying && Array.isArray(mgr.resultData) && mgr.resultData.length > 0) {
+            return mgr.resultData.some(d => String(d.id) === this._myId());
+        }
+        return mgr.myVote === true || this.isPlaying;
+    },
+
+    claimColor: function(excludeIdx) {
+        const myId = this._myId();
+        if (!this._canClaimColor()) {
+            delete this.playerColors[myId];
+            this.myColorIndex = -1;
+            return;
+        }
+        delete this.playerColors[myId]; // 再主張時は自分の旧色を空き扱いにする
         const usedColors = Object.values(this.playerColors).map(c => c.idx);
-        let available = [0,1,2,3,4,5,6,7,8,9].filter(i => !usedColors.includes(i));
+        let available = [0,1,2,3,4,5,6,7,8,9].filter(i => !usedColors.includes(i) && i !== excludeIdx);
         
         if (available.length === 0) available = [0]; 
         
@@ -153,7 +200,32 @@ window.MinigamePlugins['paint_battle'] = {
         }
     },
 
+    // 開始時に自分の色を再宣言する（init時の主張を取りこぼした相手へ届ける）
+    redeclareColor: function() {
+        const myId = this._myId();
+        if (!this._canClaimColor()) {
+            delete this.playerColors[myId];
+            this.myColorIndex = -1;
+            return;
+        }
+        const mine = this.playerColors[myId];
+        if (!mine) { this.claimColor(); return; }
+        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            window.MultiplayerManager.sendData({
+                type: 'mg_plugin_sync',
+                data: { action: 'claim_color', userId: myId, idx: mine.idx, timestamp: mine.timestamp }
+            });
+        }
+    },
+
     handleColorConflict: function(data) {
+        data = Object.assign({}, data, { userId: String(data.userId) });
+        // 参加者以外の主張は受け付けない（結果データ確定後のみ判定）
+        const mgr = window.MinigameManager;
+        if (this.isPlaying && mgr && Array.isArray(mgr.resultData) && mgr.resultData.length > 0 &&
+            !mgr.resultData.some(d => String(d.id) === data.userId)) {
+            return;
+        }
         let conflictId = null;
         for (let id in this.playerColors) {
             if (id !== data.userId && this.playerColors[id].idx === data.idx) {
@@ -165,16 +237,29 @@ window.MinigamePlugins['paint_battle'] = {
             let existing = this.playerColors[conflictId];
             if (data.timestamp < existing.timestamp || (data.timestamp === existing.timestamp && data.userId < conflictId)) {
                 this.playerColors[data.userId] = { idx: data.idx, timestamp: data.timestamp };
-                if (conflictId === String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local')) {
-                    this.claimColor(); 
+                if (conflictId === this._myId()) {
+                    this.claimColor(data.idx);
                 } else {
                     delete this.playerColors[conflictId];
+                    this.notifyColorConflict(conflictId, data.idx, data.userId);
                 }
+            } else {
+                // 既存が勝ち: 主張者へ競合を通知して色を変えさせる
+                if (data.userId !== this._myId()) this.notifyColorConflict(data.userId, data.idx, conflictId);
             }
         } else {
             this.playerColors[data.userId] = { idx: data.idx, timestamp: data.timestamp };
         }
         this.updatePlayerColors();
+    },
+
+    notifyColorConflict: function(loserId, idx, winnerId) {
+        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            window.MultiplayerManager.sendData({
+                type: 'mg_plugin_sync',
+                data: { action: 'claim_color_conflict', to: String(loserId), idx: idx, winnerId: String(winnerId) }
+            });
+        }
     },
 
     updatePlayerColors: function() {
@@ -374,6 +459,7 @@ window.MinigamePlugins['paint_battle'] = {
         
         window.ItemSystem.forceItemType = 'bomb';
         window.ItemSystem.isStackable = false;
+        if (this._origMaxItems === null) this._origMaxItems = window.ItemSystem.maxItems;
         window.ItemSystem.maxItems = this.settings && this.settings.items ? parseInt(this.settings.items, 10) : 1;
 
         this.originalPlaceFieldItem = window.ItemSystem.placeFieldItem;
@@ -422,6 +508,7 @@ window.MinigamePlugins['paint_battle'] = {
         this.originalPlaceBomb = window.ItemEffects.placeBomb;
         window.ItemEffects.placeBomb = function(pos, isOriginator) {
             if (typeof scene === 'undefined' || !scene) return;
+            if (isOriginator && (!self.isPlaying || window.isSpectatorMode || self._isMyRetired() || !self._isParticipant())) return;
             const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
             
             let ownerId = myId; 
@@ -450,8 +537,8 @@ window.MinigamePlugins['paint_battle'] = {
         window.ItemEffects.explodeBomb = function(bomb) {
             
             let colorVal = 0xffaa00; 
-            if (self.playerColors[bomb.ownerId]) {
-                colorVal = self.COLORS[self.playerColors[bomb.ownerId].idx].hex;
+            if (self.playerColors[String(bomb.ownerId)]) {
+                colorVal = self.COLORS[self.playerColors[String(bomb.ownerId)].idx].hex;
             }
             const colorObj = new THREE.Color(colorVal);
             const prevExpLength = window.ItemEffects.explosions.length;
@@ -477,11 +564,18 @@ window.MinigamePlugins['paint_battle'] = {
             }
 
             if (!self.isPlaying) return;
-            
+            // リタイア済み（自分含む）の爆弾では塗れない
+            {
+                const mgr = window.MinigameManager;
+                const ownerData = (mgr && mgr.resultData) ? mgr.resultData.find(d => String(d.id) === String(bomb.ownerId)) : null;
+                if ((String(bomb.ownerId) === self._myId() && (window.isSpectatorMode || self._isMyRetired() || !self._isParticipant())) ||
+                    (ownerData && ownerData.isRetired)) return;
+            }
+
             const bs = typeof blockSize !== 'undefined' ? blockSize : 4.0;
             const maxRadius = 4.5 * bs;
             const rSq = maxRadius * maxRadius;
-            const ownerId = bomb.ownerId;
+            const ownerId = String(bomb.ownerId);
             const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
             let paintedCount = 0;
             
@@ -538,6 +632,7 @@ window.MinigamePlugins['paint_battle'] = {
         console.log("[Paint Battle] Game Started!");
         this.isPlaying = true;
         this.remainTime = this.timeLimit * 60;
+        this.redeclareColor(); // 開始時に色を再宣言（取りこぼし対策）
     },
 
     update: function(delta) {
@@ -555,8 +650,8 @@ window.MinigamePlugins['paint_battle'] = {
             return;
         }
 
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
-            if (player.position.y < -25) {
+        if (this._canFallPenalty() && typeof player !== 'undefined' && player) {
+            if (player.position.y < -20) {
                 this.handleFallPenalty();
             }
         }
@@ -565,6 +660,18 @@ window.MinigamePlugins['paint_battle'] = {
         let s = Math.floor(this.remainTime % 60);
         let timeStr = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
         if (window.MinigameUI) window.MinigameUI.updateTimer(timeStr);
+
+        // 塗りバッファと保留スコアの定期送信（リスポーン中でも止めない）
+        this.syncTimer += delta;
+        if (this.syncTimer > 0.1) {
+            this.syncTimer = 0;
+            this.flushPaintBuffer();
+        }
+        this._scoreSyncTimer += delta;
+        if (this._scoreSyncPending && this._scoreSyncTimer >= 0.25) {
+            this._scoreSyncPending = false;
+            this.syncMyScoreToManager("", true);
+        }
 
         if (this.isRespawning) {
             this.respawnTimer -= delta;
@@ -597,26 +704,27 @@ window.MinigamePlugins['paint_battle'] = {
             return; 
         }
 
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
+        if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant() && typeof player !== 'undefined' && player) {
             this.checkPlayerStep();
         }
+    },
 
-        this.syncTimer += delta;
-        if (this.syncTimer > 0.1 && this.paintBuffer.length > 0) {
-            const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
-            if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
-                window.MultiplayerManager.sendData({
-                    type: 'mg_plugin_sync',
-                    data: { action: 'paint', cells: this.paintBuffer, ownerId: myId }
-                });
-            }
-            this.paintBuffer = [];
-            this.syncTimer = 0;
+    flushPaintBuffer: function() {
+        if (this.paintBuffer.length === 0) return;
+        const cells = this.paintBuffer;
+        this.paintBuffer = [];
+        if (window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
+        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            window.MultiplayerManager.sendData({
+                type: 'mg_plugin_sync',
+                data: { action: 'paint', cells: cells, ownerId: this._myId() }
+            });
         }
     },
 
     checkPlayerStep: function() {
-        if (!this.paintMesh) return;
+        if (!this.paintMesh || !this.isPlaying) return;
+        if (window.isSpectatorMode || this._isMyRetired() || !this._isParticipant()) return;
         
         let pRadius = typeof playerRadius !== 'undefined' ? playerRadius : 1.2;
         let myStepHeight = typeof stepHeight !== 'undefined' ? stepHeight : 0.5;
@@ -678,12 +786,20 @@ window.MinigamePlugins['paint_battle'] = {
         }
     },
 
-    syncMyScoreToManager: function(statusText = "") {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+    syncMyScoreToManager: function(statusText = "", force = false) {
+        if (!this._canSyncScore()) return;
+        // スコア同期の洪水抑制: 通常は0.25秒に1回へまとめる（終了時は force）
+        if (!force && !statusText && this._scoreSyncTimer < 0.25) {
+            this._scoreSyncPending = true;
+            return;
+        }
+        this._scoreSyncTimer = 0;
+        this._scoreSyncPending = false;
+        const myId = this._myId();
         let cText = `${this.myScore} pt`;
         
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const myData = window.MinigameManager.resultData.find(d => d.id === myId);
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === myId);
             if (myData && !myData.isRetired) {
                 myData.scoreValue = this.myScore;
                 myData.scoreText = cText;
@@ -702,7 +818,7 @@ window.MinigamePlugins['paint_battle'] = {
                 scoreValue: this.myScore,
                 scoreText: cText,
                 statusText: statusText,
-                isRetired: false
+                isRetired: this._isMyRetired()
             });
             // ★ リストUI用にmg_reply_scoreも同時に送信し、自分のUIも更新する
             window.MultiplayerManager.sendData({
@@ -722,6 +838,7 @@ window.MinigamePlugins['paint_battle'] = {
     },
 
     handleFallPenalty: function() {
+        if (!this._canFallPenalty()) return;
         if (this.isRespawning) return;
         this.isRespawning = true;
         this.respawnTimer = 3.0; 
@@ -735,8 +852,8 @@ window.MinigamePlugins['paint_battle'] = {
                 window.MapManager.respawnPlayer();
             } else {
                 player.position.set(0, 20, 0); 
-                window.verticalVelocity = 0;
-                window.isJumping = true; 
+                if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
+                if (typeof window.setIsJumping === 'function') window.setIsJumping(true); 
             }
             if (window.ItemSystem) window.ItemSystem.isOnNet = true;
         }
@@ -753,25 +870,43 @@ window.MinigamePlugins['paint_battle'] = {
     handleNetwork: function(data) {
         if (data.action === 'claim_color') {
             this.handleColorConflict(data);
+        } else if (data.action === 'claim_color_conflict') {
+            // 競合通知を受けた敗者は色を主張し直す
+            if (String(data.to) === this._myId()) {
+                const mine = this.playerColors[this._myId()];
+                if (mine && mine.idx === data.idx) this.claimColor(data.idx);
+            }
         } else if (data.action === 'paint') {
             let updated = false;
-            const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
-            
+            let scoreChanged = false;
+            const myId = this._myId();
+            const ownerId = String(data.ownerId);
+            const mgr = window.MinigameManager;
+            const ownerData = (mgr && mgr.resultData) ? mgr.resultData.find(d => String(d.id) === ownerId) : null;
+            if (ownerData && ownerData.isRetired) return; // リタイア後の塗りは受け付けない
+
             for (let id of data.cells) {
                 let cell = this.cells[id];
-                if (cell && cell.owner !== data.ownerId) {
+                if (cell && cell.owner !== ownerId) {
                     if (cell.owner === myId) {
-                        this.myScore--; 
-                        this.updateScoreUI();
-                        this.syncMyScoreToManager(); 
+                        this.myScore--;
+                        scoreChanged = true;
                     }
-                    cell.owner = data.ownerId;
-                    this.updateCellColor(cell, data.ownerId);
+                    cell.owner = ownerId;
+                    this.updateCellColor(cell, ownerId);
                     updated = true;
                 }
             }
-            if (updated) this.paintMesh.geometry.attributes.color.needsUpdate = true;
+            if (scoreChanged) {
+                this.updateScoreUI();
+                this.syncMyScoreToManager(); // まとめて1回だけ
+            }
+            if (updated && this.paintMesh) this.paintMesh.geometry.attributes.color.needsUpdate = true;
         } else if (data.action === 'place_colored_bomb') {
+            data = Object.assign({}, data, { ownerId: String(data.ownerId) });
+            const mgr2 = window.MinigameManager;
+            const ownerData2 = (mgr2 && mgr2.resultData) ? mgr2.resultData.find(d => String(d.id) === data.ownerId) : null;
+            if (ownerData2 && ownerData2.isRetired) return;
             if (typeof scene === 'undefined' || !scene) return;
             let colorVal = 0x111111;
             if (this.playerColors[data.ownerId]) colorVal = this.COLORS[this.playerColors[data.ownerId].idx].hex;
@@ -800,14 +935,19 @@ window.MinigamePlugins['paint_battle'] = {
         this.myScore = finalScore;
         
         this.updateScoreUI();
-        this.syncMyScoreToManager("タイムアップ"); 
+        this.flushPaintBuffer(); // 終了直前の塗りを必ず送る
+        this.syncMyScoreToManager("タイムアップ", true);
 
         if (window.MinigameManager) window.MinigameManager.endGame();
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) {
+            this._retired = true;
+            this.paintBuffer = []; // リタイア後の塗り送信を止める
+        }
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const data = window.MinigameManager.resultData.find(d => d.id === userId);
+            const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
                 data.isRetired = true;
                 data.scoreValue = -1; 
@@ -860,9 +1000,14 @@ window.MinigamePlugins['paint_battle'] = {
             this.scoreUI = null;
         }
 
+        if (window.ItemSystem && this._origMaxItems !== null) {
+            window.ItemSystem.maxItems = this._origMaxItems;
+            this._origMaxItems = null;
+        }
         this.cells = [];
         this.gridMap = {};
         this.playerColors = {};
+        this.paintBuffer = [];
     },
 
     createUI: function() {
@@ -882,6 +1027,11 @@ window.MinigamePlugins['paint_battle'] = {
         const uiLayer = document.getElementById('ui-layer');
         if (uiLayer) uiLayer.appendChild(this.scoreUI);
     },
+
+    // コア連携用インターフェース（リタイア時はペナルティ値を返す）
+    getScoreValue: function() { return this._isMyRetired() ? -1 : this.myScore; },
+    getScoreString: function() { return this._isMyRetired() ? "リタイア" : `${this.myScore} pt`; },
+    getStatusString: function() { return this._isMyRetired() ? "リタイア" : (this.isPlaying ? "プレイ中" : "終了"); },
 
     updateScoreUI: function() {
         const countEl = document.getElementById('paint-score-count');

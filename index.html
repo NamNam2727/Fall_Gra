@@ -112,7 +112,16 @@
     </div>
 </div>
 
-<script src="https://namnam2727.github.io/Fall_Gra/gravity_setup.js?v=3"></script>
+<script src="https://namnam2727.github.io/Fall_Gra/gravity_setup.js?v=3" onerror="window.__gravitySetupLoadFailed=true"></script>
+<script>
+    // gravity_setup.js 自体が読み込めない場合にローディング画面で止まらないよう知らせる
+    setTimeout(function () {
+        if (!window.GameState) {
+            var msg = document.getElementById('loading-msg');
+            if (msg) msg.textContent = '起動スクリプトの読み込みに失敗しました。通信環境を確認して再読み込みしてください。';
+        }
+    }, 10000);
+</script>
 
 </body>
 </html>

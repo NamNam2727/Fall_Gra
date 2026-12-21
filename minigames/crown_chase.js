@@ -42,9 +42,31 @@ window.MinigamePlugins['crown_chase'] = {
     originalUpdateSlotUI: null,
     originalUseItem: null,
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Crown Chase] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
@@ -61,6 +83,9 @@ window.MinigamePlugins['crown_chase'] = {
         this.respawnTimer = 0;
         this.isRespawning = false;
         this.penaltyType = null;
+        this._crownExitHandledFor = null;
+        this._crownStateRequestedAt = 0;
+        this._crownStateReceived = false;
 
         // メッシュ・UI等の生成
         this.createCrownSprites();
@@ -71,10 +96,16 @@ window.MinigamePlugins['crown_chase'] = {
         const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
         const self = this;
 
-        // 1. リタイア処理のフック (明示的リタイア時のみ👑をドロップ)
+        // 1. リタイア処理のフック
+        // 落下（main.js のフラグあり）は落下ペナルティ、無ければ本当のリタイアとして👑をドロップ
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (this.crownOwner === myId && typeof player !== 'undefined') {
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (this._canFallPenalty()) this.handleFallPenalty();
+                return;
+            }
+            if (String(this.crownOwner) === myId && typeof player !== 'undefined' && player) {
                 let ts = Date.now();
                 let dropPos = player.position.clone();
                 this.dropCrown(dropPos, ts);
@@ -95,6 +126,7 @@ window.MinigamePlugins['crown_chase'] = {
                 if (this.state !== 'PLAYING') return;
                 
                 const myData = this.resultData.find(d => String(d.id) === myId);
+                if (!myData || window.isSpectatorMode && !(myData && myData.isRetired)) return;
                 let cVal = 0, cText = "-", cStatus = "負け";
 
                 if (myData && myData.isRetired) {
@@ -106,9 +138,9 @@ window.MinigamePlugins['crown_chase'] = {
                     cText = "-";
                     cStatus = "引き分け";
                 } else {
-                    cVal = (self.crownOwner === myId) ? 1 : 0;
-                    cText = (self.crownOwner === myId) ? '👑' : '-';
-                    cStatus = (self.crownOwner === myId) ? "勝ち" : "負け";
+                    cVal = (String(self.crownOwner) === myId) ? 1 : 0;
+                    cText = (String(self.crownOwner) === myId) ? '👑' : '-';
+                    cStatus = (String(self.crownOwner) === myId) ? "勝ち" : "負け";
                 }
 
                 if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
@@ -137,7 +169,7 @@ window.MinigamePlugins['crown_chase'] = {
         if (window.ItemSystem) {
             this.originalUpdateSlotUI = window.ItemSystem.updateSlotUI;
             window.ItemSystem.updateSlotUI = function() {
-                if (self.crownOwner === myId) {
+                if (String(self.crownOwner) === myId) {
                     if (this.slotUI) {
                         this.slotUI.classList.add('active');
                         this.slotUI.innerHTML = '<div style="font-size:30px; filter: drop-shadow(0 0 5px #ffaa00); text-shadow: 0 0 10px #ffaa00; pointer-events: none;">👑</div>';
@@ -150,7 +182,7 @@ window.MinigamePlugins['crown_chase'] = {
             // 4. アイテム使用のフック (👑所持中は使用不可)
             this.originalUseItem = window.ItemSystem.useItem;
             window.ItemSystem.useItem = function() {
-                if (self.crownOwner === myId) {
+                if (String(self.crownOwner) === myId) {
                     if (typeof window.addLog === 'function') window.addLog('<span style="color:#ffaa00;">王冠所持中はアイテムを使用できません！</span>', 'sys');
                     return;
                 }
@@ -253,6 +285,21 @@ window.MinigamePlugins['crown_chase'] = {
         this.isPlaying = true;
         this.remainTime = this.timeLimit * 60;
         
+        // 途中入室（開始時刻から大きく過ぎている）場合は初期配置を勝手に作らず、
+        // 他クライアントへ現在の王冠状態を問い合わせる（応答が無ければ update で初期配置にフォールバック）
+        const mgr = window.MinigameManager;
+        const lateJoin = mgr && mgr.targetStartTime > 0 && (Date.now() - mgr.targetStartTime > 5000);
+        if (lateJoin && this.currentCrownTimestamp === 0) {
+            this._crownStateRequestedAt = Date.now();
+            if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+                window.MultiplayerManager.sendData({
+                    type: 'mg_plugin_sync',
+                    data: { action: 'request_crown_state', userId: this._myId() }
+                });
+            }
+            return;
+        }
+
         // STARTアニメーションが完了した直後に王冠をスポーンさせる
         if (this.currentCrownTimestamp === 0 && window.MinigameManager.targetStartTime > 0) {
             if (this.validFloors.length === 0) this.collectValidFloors();
@@ -270,10 +317,13 @@ window.MinigamePlugins['crown_chase'] = {
     update: function(delta) {
         if (!this.isPlaying) return;
 
-        // 落下判定 (main.jsの強制リタイアラインより手前で検知)
-        if (typeof player !== 'undefined' && player && player.position.y < -25 && !this.isRespawning) {
+        // 落下判定 (main.jsのリスポーン(-30)より手前(-20)で検知。観戦・不参加・リタイア済みでは発動しない)
+        if (this._canFallPenalty() && typeof player !== 'undefined' && player && player.position.y < -20 && !this.isRespawning) {
             this.handleFallPenalty();
         }
+
+        this.checkCrownOwnerExit();
+        this.checkCrownStateFallback();
 
         this.remainTime -= delta;
         if (this.remainTime <= 0) {
@@ -323,7 +373,7 @@ window.MinigamePlugins['crown_chase'] = {
             if (window.ItemEffects && window.ItemEffects.knockback) kbTimer = window.ItemEffects.knockback.timer;
             else if (window.ItemSystem && window.ItemSystem.knockback) kbTimer = window.ItemSystem.knockback.timer;
 
-            if (kbTimer > 0 && this.prevKbTimer <= 0 && this.crownOwner === myId && typeof player !== 'undefined') {
+            if (kbTimer > 0 && this.prevKbTimer <= 0 && String(this.crownOwner) === myId && typeof player !== 'undefined') {
                 let ts = Date.now();
                 let dropPos = player.position.clone();
                 dropPos.y += 1.0;
@@ -349,8 +399,57 @@ window.MinigamePlugins['crown_chase'] = {
     // ==========================================
     // 接触判定とラグ補正
     // ==========================================
+    // 王冠所持者が退室・リタイアしたら王冠を決定的な位置へ再配置する
+    checkCrownOwnerExit: function() {
+        if (!this.isPlaying || this.crownState !== 'HELD' || !this.crownOwner) return;
+        const ownerId = String(this.crownOwner);
+        if (ownerId === this._myId()) return;
+        const others = (window.MultiplayerManager && window.MultiplayerManager.otherPlayers) || {};
+        const mgr = window.MinigameManager;
+        const ownerData = (mgr && mgr.resultData) ? mgr.resultData.find(d => String(d.id) === ownerId) : null;
+        const ownerGone = !others[ownerId];
+        const ownerRetired = !!(ownerData && ownerData.isRetired);
+        if (!ownerGone && !ownerRetired) return;
+        const handledKey = ownerId + '@' + this.currentCrownTimestamp;
+        if (this._crownExitHandledFor === handledKey) return;
+        this._crownExitHandledFor = handledKey;
+        if (this.validFloors.length === 0) this.collectValidFloors();
+        if (this.validFloors.length === 0) return;
+        // 全クライアントで同じ位置になるよう、開始時刻と所持開始時刻から決定的に選ぶ
+        const seed = ((mgr && mgr.targetStartTime) || 0) + this.currentCrownTimestamp;
+        const prng = this.createPRNG(seed);
+        const pos = this.validFloors[Math.floor(prng() * this.validFloors.length)];
+        const ts = this.currentCrownTimestamp + 1;
+        this.respawnCrown(pos, ts);
+        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            window.MultiplayerManager.sendData({
+                type: 'mg_plugin_sync',
+                data: { action: 'respawn_crown', pos: pos, timestamp: ts }
+            });
+        }
+        if (typeof window.addLog === 'function') {
+            window.addLog('<span style="color:#ffaa00;">👑 王冠の所持者がいなくなったため、王冠が再配置された！</span>', 'sys');
+        }
+    },
+
+    // 途中入室時の状態問い合わせに応答が無ければ初期配置にフォールバックする
+    checkCrownStateFallback: function() {
+        if (!this.isPlaying || this._crownStateReceived) return;
+        if (!this._crownStateRequestedAt || this.currentCrownTimestamp !== 0) return;
+        if (Date.now() - this._crownStateRequestedAt < 2000) return;
+        this._crownStateRequestedAt = 0;
+        const mgr = window.MinigameManager;
+        if (mgr && mgr.targetStartTime > 0) {
+            if (this.validFloors.length === 0) this.collectValidFloors();
+            if (this.validFloors.length === 0) return;
+            const prng = this.createPRNG(mgr.targetStartTime);
+            const pos = this.validFloors[Math.floor(prng() * this.validFloors.length)];
+            this.respawnCrown(pos, mgr.targetStartTime);
+        }
+    },
+
     checkCollision: function(myId) {
-        if (window.isSpectatorMode || typeof player === 'undefined' || !player || this.isRespawning) return;
+        if (window.isSpectatorMode || this._isMyRetired() || !this._isParticipant() || typeof player === 'undefined' || !player || this.isRespawning) return;
 
         const HIT_RADIUS = 3.0; 
 
@@ -363,7 +462,7 @@ window.MinigamePlugins['crown_chase'] = {
             if (Math.hypot(dx, dz) < HIT_RADIUS && dy < 3.0) {
                 this.tryTakeCrown(myId, 'drop');
             }
-        } else if (this.crownState === 'HELD' && this.crownOwner !== myId) {
+        } else if (this.crownState === 'HELD' && String(this.crownOwner) !== myId) {
             // 他人が持っている王冠を奪取
             let targetPlayer = window.MultiplayerManager ? window.MultiplayerManager.otherPlayers[this.crownOwner] : null;
             if (targetPlayer && targetPlayer.mesh) {
@@ -418,19 +517,53 @@ window.MinigamePlugins['crown_chase'] = {
     // 状態の同期と描画更新
     // ==========================================
     handleNetwork: function(data) {
+        const mgr = window.MinigameManager;
+        const isRetiredUser = (uid) => {
+            const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === String(uid)) : null;
+            return !!(d && d.isRetired);
+        };
         if (data.action === 'take_crown') {
-            // 競合解決：クールダウン期間中により古い要求が届いたら上書きする
-            if (Date.now() - this.lastCrownStateChangeTime < 300) {
-                if (data.timestamp < this.currentCrownTimestamp) {
-                    this.setCrownOwner(data.userId, data.timestamp);
-                }
-            } else {
-                this.setCrownOwner(data.userId, data.timestamp);
-            }
+            const senderId = String(data.userId);
+            if (isRetiredUser(senderId)) return;
+            const ts = data.timestamp;
+            if (typeof ts !== 'number') return;
+            // 競合解決: 状態変更直後(300ms以内)に届いた「より古い」主張は先着として勝たせる。
+            // それ以外の古い主張（遅延到着）は現在の状態を巻き戻さない。
+            const withinCooldown = Date.now() - this.lastCrownStateChangeTime < 300;
+            if (ts < this.currentCrownTimestamp && !withinCooldown) return;
+            if (ts === this.currentCrownTimestamp && this.crownOwner && senderId >= String(this.crownOwner)) return;
+            this.setCrownOwner(senderId, ts);
         } else if (data.action === 'drop_crown') {
+            if (typeof data.timestamp === 'number' && data.timestamp < this.currentCrownTimestamp) return;
             this.dropCrown(data.pos, data.timestamp);
         } else if (data.action === 'respawn_crown') {
+            if (typeof data.timestamp === 'number' && data.timestamp < this.currentCrownTimestamp) return;
             this.respawnCrown(data.pos, data.timestamp);
+        } else if (data.action === 'request_crown_state') {
+            // 途中入室者へ現在の王冠状態を教える（状態を持っている参加者のみ応答）
+            if (this.currentCrownTimestamp > 0 && this._isParticipant() && !this._isMyRetired() &&
+                window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+                window.MultiplayerManager.sendData({
+                    type: 'mg_plugin_sync',
+                    data: {
+                        action: 'crown_state',
+                        state: this.crownState,
+                        ownerId: this.crownOwner ? String(this.crownOwner) : null,
+                        pos: { x: this.crownPos.x, y: this.crownPos.y, z: this.crownPos.z },
+                        timestamp: this.currentCrownTimestamp
+                    }
+                });
+            }
+        } else if (data.action === 'crown_state') {
+            if (typeof data.timestamp !== 'number') return;
+            if (data.timestamp < this.currentCrownTimestamp) return;
+            this._crownStateReceived = true;
+            this._crownStateRequestedAt = 0;
+            if (data.state === 'HELD' && data.ownerId) {
+                this.setCrownOwner(String(data.ownerId), data.timestamp);
+            } else if (data.pos) {
+                this.dropCrown(data.pos, data.timestamp);
+            }
         }
     },
 
@@ -439,12 +572,12 @@ window.MinigamePlugins['crown_chase'] = {
         const oldOwner = this.crownOwner;
         
         this.crownState = 'HELD';
-        this.crownOwner = userId;
+        this.crownOwner = String(userId);
         this.currentCrownTimestamp = timestamp;
         this.lastCrownStateChangeTime = Date.now();
         
         // 自分が奪われた場合のペナルティ処理（スタン）
-        if (oldOwner === myId && userId !== myId) {
+        if (String(oldOwner) === myId && String(userId) !== myId) {
             this.handleStunPenalty();
         }
         
@@ -455,7 +588,7 @@ window.MinigamePlugins['crown_chase'] = {
         this.syncMyScoreToManager();
 
         // 自分が取得した場合はアイテムを空にし、取得不能にする
-        if (userId === myId) {
+        if (String(userId) === myId) {
             if (window.ItemSystem) {
                 window.ItemSystem.mySlotItem = 'crown';
                 window.ItemSystem.stackedCount = 0;
@@ -503,7 +636,7 @@ window.MinigamePlugins['crown_chase'] = {
         const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
         
         // 自分自身
-        if (this.crownOwner === myId && typeof player !== 'undefined' && player) {
+        if (String(this.crownOwner) === myId && typeof player !== 'undefined' && player) {
             if (!this.remoteCrownSprites[myId]) {
                 const mat = new THREE.SpriteMaterial({ map: this.dropCrownSprite.material.map, transparent: true, alphaTest: 0.5, depthTest: true, depthWrite: true });
                 const spr = new THREE.Sprite(mat);
@@ -523,7 +656,7 @@ window.MinigamePlugins['crown_chase'] = {
                 let op = window.MultiplayerManager.otherPlayers[id];
                 if (!op.mesh) continue;
 
-                if (this.crownOwner === id) {
+                if (String(this.crownOwner) === String(id)) {
                     if (!this.remoteCrownSprites[id]) {
                         const mat = new THREE.SpriteMaterial({ map: this.dropCrownSprite.material.map, transparent: true, alphaTest: 0.5, depthTest: true, depthWrite: true });
                         const spr = new THREE.Sprite(mat);
@@ -547,7 +680,7 @@ window.MinigamePlugins['crown_chase'] = {
         }
 
         // 矢印ガイドの更新
-        if (this.crownOwner === myId || !this.isPlaying || window.isSpectatorMode || typeof player === 'undefined') {
+        if (String(this.crownOwner) === myId || !this.isPlaying || window.isSpectatorMode || typeof player === 'undefined') {
             if (this.guideArrow) this.guideArrow.visible = false;
         } else {
             if (this.guideArrow) {
@@ -574,7 +707,7 @@ window.MinigamePlugins['crown_chase'] = {
     // UI・ペナルティ・勝敗
     // ==========================================
     syncMyScoreToManager: function() {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        const myId = this._myId();
         
         let cVal = 0;
         let cText = "-";
@@ -582,7 +715,7 @@ window.MinigamePlugins['crown_chase'] = {
 
         if (this.crownState === 'SPAWNED') {
             cStatus = "引き分け";
-        } else if (this.crownOwner === myId) {
+        } else if (String(this.crownOwner) === myId) {
             cVal = 1;
             cText = '👑';
             cStatus = "勝ち";
@@ -604,9 +737,9 @@ window.MinigamePlugins['crown_chase'] = {
             }
         }
 
-        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+        if (this._canSyncScore() && window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
             window.MultiplayerManager.sendData({
-                type: 'mg_update_score', userId: myId, scoreValue: cVal, scoreText: cText, statusText: cStatus, isRetired: false
+                type: 'mg_update_score', userId: myId, scoreValue: cVal, scoreText: cText, statusText: cStatus, isRetired: this._isMyRetired()
             });
         }
         this.updateScoreUI();
@@ -624,12 +757,13 @@ window.MinigamePlugins['crown_chase'] = {
         }
         
         if (typeof player !== 'undefined' && player) {
-            window.verticalVelocity = 0;
+            if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
             if (window.ItemSystem) window.ItemSystem.isOnNet = true; 
         }
     },
 
     handleFallPenalty: function() {
+        if (!this._canFallPenalty()) return;
         if (this.isRespawning) return;
         this.isRespawning = true;
         this.penaltyType = 'fall';
@@ -637,7 +771,7 @@ window.MinigamePlugins['crown_chase'] = {
         
         const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
 
-        if (this.crownOwner === myId) {
+        if (String(this.crownOwner) === myId) {
             // ランダムに再配置
             let prng = this.createPRNG(Date.now()); 
             if (this.validFloors.length === 0) this.collectValidFloors();
@@ -667,8 +801,8 @@ window.MinigamePlugins['crown_chase'] = {
                 window.MapManager.respawnPlayer();
             } else {
                 player.position.set(0, 20, 0); 
-                window.verticalVelocity = 0;
-                window.isJumping = true; 
+                if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
+                if (typeof window.setIsJumping === 'function') window.setIsJumping(true); 
             }
             if (window.ItemSystem) window.ItemSystem.isOnNet = true;
         }
@@ -682,30 +816,20 @@ window.MinigamePlugins['crown_chase'] = {
         this.isPlaying = false;
 
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            window.MinigameManager.resultData.forEach(data => {
-                if (!data.isRetired) {
-                    if (this.crownState === 'SPAWNED') {
-                        data.scoreValue = 0;
-                        data.scoreText = "-";
-                        data.statusText = "引き分け";
-                    } else {
-                        if (String(data.id) === this.crownOwner) {
-                            data.scoreValue = 1;
-                            data.scoreText = "👑";
-                            data.statusText = "WIN";
-                        } else {
-                            data.scoreValue = 0;
-                            data.scoreText = "-";
-                            data.statusText = "LOSE";
-                        }
-                    }
-                }
-            });
+            // 自分の最終スコアだけを確定する（他人の分は各自が送信する）
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === this._myId());
+            if (myData && !myData.isRetired && this._isParticipant() && !window.isSpectatorMode) {
+                myData.scoreValue = this.getScoreValue();
+                myData.scoreText = this.getScoreString();
+                myData.statusText = this.crownState === 'SPAWNED' ? "引き分け" :
+                    (String(this.crownOwner) === this._myId() ? "WIN" : "LOSE");
+            }
             window.MinigameManager.endGame();
         }
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) this._retired = true;
         if (window.MinigameManager && window.MinigameManager.resultData) {
             const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
@@ -798,7 +922,7 @@ window.MinigamePlugins['crown_chase'] = {
         if (this.crownState === 'SPAWNED') {
             statusEl.innerText = "ドロップ中";
             statusEl.style.color = "#ffffff";
-        } else if (this.crownOwner === myId) {
+        } else if (String(this.crownOwner) === myId) {
             statusEl.innerText = "逃げ切れ！";
             statusEl.style.color = "#00ff00";
         } else {
@@ -807,9 +931,19 @@ window.MinigamePlugins['crown_chase'] = {
         }
     },
 
-    // コア連携用インターフェース
-    getScoreValue: function() { return 0; },
-    getScoreString: function() { return "-"; },
-    getStatusString: function() { return ""; }
+    // コア連携用インターフェース（リタイア時はペナルティ値を返す）
+    getScoreValue: function() {
+        if (this._isMyRetired()) return -1;
+        return (this.crownState === 'HELD' && String(this.crownOwner) === this._myId()) ? 1 : 0;
+    },
+    getScoreString: function() {
+        if (this._isMyRetired()) return "-";
+        return (this.crownState === 'HELD' && String(this.crownOwner) === this._myId()) ? "👑" : "-";
+    },
+    getStatusString: function() {
+        if (this._isMyRetired()) return "リタイア";
+        if (this.crownState === 'SPAWNED') return "引き分け";
+        return String(this.crownOwner) === this._myId() ? "勝ち" : "負け";
+    }
 };
 

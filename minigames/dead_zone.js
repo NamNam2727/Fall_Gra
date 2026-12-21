@@ -26,9 +26,31 @@ window.MinigamePlugins['dead_zone'] = {
     zoneRadius: 10.0,
     intervalDecrement: 0.03, // (6 - 制限時間) * 0.01
 
+    _retired: false,
+    _myId: function() { return String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local'); },
+    _isMyRetired: function() {
+        if (this._retired) return true;
+        const mgr = window.MinigameManager;
+        const d = (mgr && mgr.resultData) ? mgr.resultData.find(x => String(x.id) === this._myId()) : null;
+        return !!(d && d.isRetired);
+    },
+    _isParticipant: function() {
+        const mgr = window.MinigameManager;
+        if (!mgr) return true;
+        if (mgr.myVote === false) return false;
+        // カウントダウン中は前ゲームの resultData が残りうるため、PLAYING 中のみそれで判定する
+        if (Array.isArray(mgr.resultData) && mgr.resultData.length > 0 && (!mgr.state || mgr.state === 'PLAYING')) {
+            return mgr.resultData.some(x => String(x.id) === this._myId());
+        }
+        return mgr.myVote === true;
+    },
+    _canSyncScore: function() { return !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+    _canFallPenalty: function() { return this.isPlaying && !window.isSpectatorMode && !this._isMyRetired() && this._isParticipant(); },
+
     init: function(settings) {
         console.log("[Dead Zone] Initializing...");
         this.isPlaying = false;
+        this._retired = false;
         this.isPrepared = false;
         this.settings = settings;
         this.timeLimit = settings && settings.time ? parseInt(settings.time, 10) : 3;
@@ -42,14 +64,16 @@ window.MinigamePlugins['dead_zone'] = {
         this.zoneSchedules = [];
         this.explosions = [];
 
-        // 落下フック (爆発でのリタイアと落下ペナルティを区別する)
+        // 落下フック: このゲームは落下＝即リタイア。
+        // main.js の落下フラグが立っていてもペナルティにはせず、そのままリタイアさせる。
+        // ただし観戦・カウントダウン中・不参加・リタイア済みの落下では発動させない。
         this.originalExecuteRetire = window.MinigameManager.executeRetire;
         window.MinigameManager.executeRetire = () => {
-            if (typeof player !== 'undefined' && player.position.y < -20) {
-                this.handleFallPenalty();
-            } else {
-                this.originalExecuteRetire.call(window.MinigameManager);
+            if (window._fallPenaltyPending) {
+                window._fallPenaltyPending = false;
+                if (!this._canFallPenalty()) return;
             }
+            this.originalExecuteRetire.call(window.MinigameManager);
         };
     },
 
@@ -96,6 +120,7 @@ window.MinigamePlugins['dead_zone'] = {
     generateSchedules: function(seed) {
         const prng = this.createPRNG(seed);
         this.zoneSchedules = [];
+        if (!this.validFloors || this.validFloors.length === 0) return;
         
         let t = 0;
         let currentInterval = 2.5; // 初期出現間隔
@@ -104,9 +129,13 @@ window.MinigamePlugins['dead_zone'] = {
         // 制限時間を少し超えるまでスケジュールを事前構築しておく
         const maxTime = this.timeLimit * 60 + 10; 
         
+        // スケジュール上限（難易度の暴走と件数爆発の防止）:
+        // 同時ゾーン最大12個・出現間隔下限0.7秒。3分設定では約2,000件で頭打ちになる。
+        const MAX_SIMULTANEOUS_ZONES = 12;
+        const MIN_INTERVAL = 0.7;
         for (let i = 0; i < 2000; i++) {
-            // ★ 5回出現するごとに、同時に出す数を1個ずつ増やす
-            let spawnCount = Math.floor(waveCount / 5) + 1; 
+            // ★ 5回出現するごとに、同時に出す数を1個ずつ増やす（上限あり）
+            let spawnCount = Math.min(MAX_SIMULTANEOUS_ZONES, Math.floor(waveCount / 5) + 1);
             let lifetime = currentInterval;
             
             for (let j = 0; j < spawnCount; j++) {
@@ -125,7 +154,7 @@ window.MinigamePlugins['dead_zone'] = {
             }
             
             t += lifetime;
-            currentInterval = Math.max(0.1, currentInterval - this.intervalDecrement);
+            currentInterval = Math.max(MIN_INTERVAL, currentInterval - this.intervalDecrement);
             waveCount++;
             
             if (t > maxTime) break; 
@@ -217,9 +246,11 @@ window.MinigamePlugins['dead_zone'] = {
             return;
         }
 
-        // 落下チェック (即リタイア)
-        if (!window.isSpectatorMode && typeof player !== 'undefined' && player) {
-            if (player.position.y < -25) {
+        // 落下チェック (即リタイア)。main.js のリスポーン(-30)より手前(-20)で検知し
+        // 高速落下でも飛ばさない。観戦・不参加・リタイア済みでは発動させない。
+        if (this._canFallPenalty() && typeof player !== 'undefined' && player) {
+            if (player.position.y < -20) {
+                window._fallPenaltyPending = true;
                 window.MinigameManager.executeRetire();
                 return;
             }
@@ -287,7 +318,7 @@ window.MinigamePlugins['dead_zone'] = {
         // ====================================================
         // ★ 生存時間スコアの更新（1秒毎に通信同期）
         // ====================================================
-        if (!window.isSpectatorMode) {
+        if (!window.isSpectatorMode && !this._isMyRetired() && this._isParticipant()) {
             let currentSec = Math.floor(elapsed);
             if (currentSec > this.myScore) {
                 this.myScore = currentSec;
@@ -300,7 +331,7 @@ window.MinigamePlugins['dead_zone'] = {
     triggerExplosion: function(sch) {
         this.createExplosion(sch.pos);
         
-        if (window.isSpectatorMode || !player) return;
+        if (window.isSpectatorMode || this._isMyRetired() || !this._isParticipant() || !this.isPlaying || !player) return;
         
         let dx = player.position.x - sch.pos.x;
         let dz = player.position.z - sch.pos.z;
@@ -312,37 +343,23 @@ window.MinigamePlugins['dead_zone'] = {
         }
     },
 
+    // 落下＝即リタイア（旧・復帰ペナルティは廃止）
     handleFallPenalty: function() {
-        if (this.isRespawning) return;
-        this.isRespawning = true;
-        this.respawnTimer = 3.0; 
-        
-        if (typeof window.addLog === 'function') {
-            window.addLog('<span style="color:#ffaa00;">落下ペナルティ！ 3秒間動けません。</span>', 'sys');
-        }
-        
-        if (typeof player !== 'undefined' && player) {
-            player.position.set(0, 20, 0); 
-            window.verticalVelocity = 0;
-            window.isJumping = true; 
-            
-            if (window.ItemSystem) window.ItemSystem.isOnNet = true;
-        }
-        
-        if (window.MultiplayerManager && typeof window.MultiplayerManager.forceSendPos === 'function') {
-            window.MultiplayerManager.forceSendPos();
-        }
+        if (!this._canFallPenalty()) return;
+        window._fallPenaltyPending = true;
+        if (window.MinigameManager) window.MinigameManager.executeRetire();
     },
 
     // ==========================================
     // 4. UI・リザルト管理
     // ==========================================
     syncMyScoreToManager: function(statusText = "") {
-        const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        if (!this._canSyncScore()) return;
+        const myId = this._myId();
         let cText = this.getScoreString();
         
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const myData = window.MinigameManager.resultData.find(d => d.id === myId);
+            const myData = window.MinigameManager.resultData.find(d => String(d.id) === myId);
             if (myData && !myData.isRetired) {
                 myData.scoreValue = this.myScore;
                 myData.scoreText = cText;
@@ -361,7 +378,7 @@ window.MinigamePlugins['dead_zone'] = {
                 scoreValue: this.myScore,
                 scoreText: cText,
                 statusText: statusText,
-                isRetired: false
+                isRetired: this._isMyRetired()
             });
             window.MultiplayerManager.sendData({
                 type: 'mg_reply_score',
@@ -390,8 +407,9 @@ window.MinigamePlugins['dead_zone'] = {
     },
 
     onRetire: function(userId) {
+        if (String(userId) === this._myId()) this._retired = true;
         if (window.MinigameManager && window.MinigameManager.resultData) {
-            const data = window.MinigameManager.resultData.find(d => d.id === userId);
+            const data = window.MinigameManager.resultData.find(d => String(d.id) === String(userId));
             if (data) {
                 data.isRetired = true;
                 data.scoreValue = this.myScore; 
@@ -467,7 +485,7 @@ window.MinigamePlugins['dead_zone'] = {
         let s = Math.floor(this.myScore % 60);
         return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`; 
     },
-    getStatusString: function() { return this.isPlaying ? "生存中" : "終了"; }
+    getStatusString: function() { if (this._isMyRetired()) return "リタイア"; return this.isPlaying ? "生存中" : "終了"; }
 };
 
 
