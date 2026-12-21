@@ -2108,12 +2108,12 @@ window.ItemEffects = {
                 // 小さな浮き上がりも天井までの余裕がある範囲に制限する。
                 let hop = 2.0;
                 if (window.mapMesh && typeof THREE !== 'undefined') {
-                    const headY = player.position.y + 1.8;
+                    const headY = player.position.y + 0.5; // プレイヤー上面(0.4)＋余裕
                     const upRay = new THREE.Raycaster(
                         new THREE.Vector3(player.position.x, headY, player.position.z),
                         new THREE.Vector3(0, 1, 0));
                     const upHits = upRay.intersectObject(window.mapMesh, false);
-                    if (upHits.length > 0) hop = Math.max(0, Math.min(hop, upHits[0].distance - 0.3));
+                    if (upHits.length > 0) hop = Math.max(0, Math.min(hop, upHits[0].distance - 0.1));
                 }
                 player.position.y += hop;
                 
@@ -3611,17 +3611,23 @@ window.updatePlayer = function(delta, ctx = window.mainContext) {
             let grav = typeof gravity !== 'undefined' ? gravity : -60.0;
             ctx.verticalVelocity += grav * delta;
             
+            // 天井判定: 接触する直前まで速度を落とさない。
+            // 旧判定は頭上3.0（プレイヤー上面0.4の2.6上）で速度を0にしていたため、
+            // 天井に触れていないのに不自然に止まって見えた。
+            let ceilingY = null;
             if (ctx.verticalVelocity > 0 && terrainMeshes.length > 0) {
-                let upRayOrigin = new THREE.Vector3(ctx.player.position.x, ctx.player.position.y + pRadius * 1.5, ctx.player.position.z);
+                const headOffset = 0.5; // プレイヤー上面(0.4)＋わずかな余裕
+                let upRayOrigin = new THREE.Vector3(ctx.player.position.x, ctx.player.position.y + headOffset, ctx.player.position.z);
                 let upRay = new THREE.Raycaster(upRayOrigin, new THREE.Vector3(0, 1, 0));
                 let upHits = upRay.intersectObjects(terrainMeshes, false);
-                
-                if (upHits.length > 0 && upHits[0].distance < pRadius * 1.0) {
-                    ctx.verticalVelocity = 0; 
-                }
+                if (upHits.length > 0) ceilingY = upHits[0].point.y - headOffset;
             }
 
             ctx.player.position.y += ctx.verticalVelocity * delta;
+            if (ceilingY !== null && ctx.player.position.y >= ceilingY) {
+                ctx.player.position.y = ceilingY;
+                ctx.verticalVelocity = 0;
+            }
             
             if (ctx.verticalVelocity < 0 && ctx.player.position.y <= currentGroundY) {
                 ctx.player.position.y = currentGroundY; 
