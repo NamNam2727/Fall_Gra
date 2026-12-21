@@ -25,10 +25,6 @@
 //   1                 ブラシをフルブロックにする
 //   2                 ブラシを坂道（向き自動）にする。置く瞬間に自分が
 //                     向いている方角に最も近い8方向が登り方向になる
-//   3〜9              ブラシを坂道（向き固定）にする（登り方向。テンキー配置の
-//                     感覚で 7=北西 8=北 9=北東 / 4=西 6=東 / 3=南東。
-//                     南西は 1 がフルブロックで使用済みのため 5 に割り当て。
-//                     南向き固定は数字には無く、2 で南を向いて置くか slope south）
 //   full / slope [向き] / erase   言葉でのブラシ選択も可（slope 向き省略時は
 //                     置く瞬間に向いている方向。向きだけの入力 e/ne/東/北東 等でも可）
 //   ブラシ装備中にアイテムスロットをタップ（アイテム使用）すると、
@@ -74,29 +70,16 @@
         east: '→', west: '←', south: '↓', north: '↑',
         northeast: '↗', northwest: '↖', southeast: '↘', southwest: '↙'
     };
-    // チャット数字入力 → ブラシ。0=削除、1=フルブロック、2=坂道（向き自動）、
-    // 3〜9=坂道（向き固定）。2 は dir:null で、置く瞬間に向いている方角に
-    // 最も近い8方向が登り方向になる（facingDir）。
-    // 向き固定はテンキー配置の感覚（7=北西 8=北 9=北東 / 4=西 6=東 / 3=南東）。
-    // 南西だけは 1 がフルブロックで使用済みのため、空いている 5（中央）に割り当てる。
-    // 南向き固定の数字は無い（2 で南を向いて置くか、言葉で slope south）。
+    // チャット数字入力 → ブラシ。0=削除、1=フルブロック、2=坂道（向き自動）のみ。
+    // 2 は dir:null で、置く瞬間に向いている方角に最も近い8方向が
+    // 登り方向になる（facingDir）。3〜9 の数字ブラシは無い
+    // （入力してもブラシは変わらず、案内ログだけ出してチャット送信もしない）。
+    // 向きを固定したい場合は言葉で slope 東 / slope northeast 等と指定する。
     const DIGIT_BRUSH = {
         '0': { type: 'erase', dir: null },
         '1': { type: 'full', dir: null },
-        '2': { type: 'slope', dir: null }, // 向き自動（向いている方角に最も近い8方向）
-        '3': { type: 'slope', dir: 'southeast' },
-        '4': { type: 'slope', dir: 'west' },
-        '5': { type: 'slope', dir: 'southwest' },
-        '6': { type: 'slope', dir: 'east' },
-        '7': { type: 'slope', dir: 'northwest' },
-        '8': { type: 'slope', dir: 'north' },
-        '9': { type: 'slope', dir: 'northeast' }
+        '2': { type: 'slope', dir: null } // 向き自動（向いている方角に最も近い8方向）
     };
-    const DIR_DIGIT = {};
-    Object.keys(DIGIT_BRUSH).forEach(k => {
-        const b = DIGIT_BRUSH[k];
-        if (b.type === 'slope') DIR_DIGIT[b.dir] = k;
-    });
 
     const DIR_ALIASES = {
         east: 'east', e: 'east', '東': 'east',
@@ -774,9 +757,8 @@
         addDebugLog('<span style="color:#00ffff;">[DEBUG] チャットに数字を入力すると所持アイテム（ブラシ）が変わります' +
             '<br>0=削除　1=フルブロック' +
             '<br>2=坂道（向き自動。向いている方角に最も近い8方向が登り方向になります）' +
-            '<br>坂道・向き固定（登り方向）: 7=北西↖ 8=北↑ 9=北東↗ / 4=西← 5=南西↙ 6=東→ / 3=南東↘' +
             '<br>アイテムスロットをタップ（使用）すると、自分のいるセルのひとつ真下のセルを変更します' +
-            '<br>（1=真下から1ブロック分のフルブロック、2〜9=真下から1ブロック上がる坂道、0=真下のブロック削除）' +
+            '<br>（1=真下から1ブロック分のフルブロック、2=真下から1ブロック上がる坂道、0=真下のブロック削除）' +
             '<br>export=現状のマップデータをコピー（Muse に貼って渡す用）、trim=余白削除、/dbg_off=終了' +
             '<br>言葉での選択も可: full / slope [向き] / erase</span>');
     }
@@ -843,7 +825,7 @@
                     return;
                 }
                 if (tokens.length === 1 && DIGIT_BRUSH[head]) {
-                    // 0=削除 / 1=フルブロック / 2=坂道（向き自動） / 3〜9=坂道（向き固定）
+                    // 0=削除 / 1=フルブロック / 2=坂道（向き自動）のみ
                     const b = DIGIT_BRUSH[head];
                     setBrush({ type: b.type, dir: b.dir, code: head });
                     return;
@@ -860,19 +842,20 @@
                     if (tokens.length === 1) {
                         setBrush({ type: 'slope', dir: null, code: '2' }); // 向きは置く瞬間の向き（2と同じ）
                     } else if (tokens.length === 2 && DIR_ALIASES[tokens[1]]) {
-                        setBrush({ type: 'slope', dir: DIR_ALIASES[tokens[1]], code: DIR_DIGIT[DIR_ALIASES[tokens[1]]] });
+                        setBrush({ type: 'slope', dir: DIR_ALIASES[tokens[1]], code: null });
                     } else {
                         addDebugLog('<span style="color:#ff0000;">[DEBUG] 向きは east/west/south/north/northeast/northwest/southeast/southwest のどれかで指定してください</span>');
                     }
                     return;
                 }
                 if (tokens.length === 1 && DIR_ALIASES[head]) {
-                    setBrush({ type: 'slope', dir: DIR_ALIASES[head], code: DIR_DIGIT[DIR_ALIASES[head]] });
+                    setBrush({ type: 'slope', dir: DIR_ALIASES[head], code: null });
                     return;
                 }
                 if (/^[+-]?(\d+|\d+\.\d*|\.\d+)$/.test(trimmedText)) {
-                    // 0〜9 以外の数値は誤ってチャット送信されないよう案内して止める
-                    addDebugLog('<span style="color:#ff0000;">[DEBUG] ブラシは 0〜9 の1桁で選んでください（0=削除、1=フルブロック、2=坂道・向き自動、3〜9=坂道・向き固定）</span>');
+                    // 3〜9 を含む対象外の数値は、誤ってチャット送信されないよう
+                    // 案内ログだけ出して止める（ブラシは変わらない）
+                    addDebugLog('<span style="color:#ff0000;">[DEBUG] ブラシは 0=削除、1=フルブロック、2=坂道（向き自動）のみです</span>');
                     return;
                 }
             }
