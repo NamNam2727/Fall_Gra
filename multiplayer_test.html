@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Fall Gras 仮想マルチプレイ検証</title>
+<style>
+  body { font-family: sans-serif; margin: 8px; background: #111; color: #eee; }
+  h1 { font-size: 18px; margin: 4px 0; }
+  #log { white-space: pre-wrap; font-family: monospace; font-size: 13px; background: #000;
+         border: 1px solid #444; padding: 8px; max-height: 40vh; overflow: auto; }
+  .pass { color: #7f7; } .fail { color: #f77; } .info { color: #9cf; }
+  #clients { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .client { flex: 1 1 320px; }
+  .client h2 { font-size: 14px; margin: 2px 0; }
+  iframe { width: 100%; height: 520px; border: 1px solid #555; background: #87CEEB; }
+  label, button { font-size: 14px; margin-right: 8px; }
+</style>
+</head>
+<body>
+<h1>Fall Gras 仮想マルチプレイ検証</h1>
+<p>偽Gravity SDK＋仮想ルーム中継で複数クライアントを同時に動かし、同期を自動照合します。
+実GRAVITYサーバーには接続しません。</p>
+<label>中継遅延(ms) <input id="delay" type="number" value="30" min="0" max="3000" style="width:70px"></label>
+<button id="run">検証を実行</button>
+<span id="summary">未実行</span>
+<div id="log"></div>
+<div id="clients"></div>
+
+<script>
+'use strict';
+// ================= 仮想ルーム中継 =================
+const rooms = new Map(); // roomId -> {permission, members: Map(clientId -> {user, frame})}
+let roomSeq = 0;
+const delayMs = () => Math.max(0, Number(document.getElementById('delay').value) || 0);
+const later = (fn) => setTimeout(fn, delayMs());
+
+function deliver(frame, payload) {
+  later(() => { try { frame.contentWindow.postMessage({ __vt: 1, kind: 'deliver', payload }, '*'); } catch (e) {} });
+}
+function notifyOthers(roomId, exceptClientId, payload) {
+  const room = rooms.get(roomId); if (!room) return;
+  for (const [cid, m] of room.members) if (cid !== exceptClientId) deliver(m.frame, payload);
+}
+
+window.addEventListener('message', (ev) => {
+  const d = ev.data;
+  if (!d || d.__vt !== 1) return;
+  const frame = framesByClient.get(d.clientId);
+  const reply = (result) => {
+    try { ev.source.postMessage({ __vt: 1, kind: 'rpc-result', id: d.id, result }, '*'); } catch (e) {}
+  };
+  if (d.kind === 'rpc') {
+    const a = d.args || {};
+    if (d.method === 'create') {
+      const roomId = 'virtual_room_' + (++roomSeq);
+      rooms.set(roomId, { permission: a.room_permission, max: a.max_players,
+                          members: new Map([[d.clientId, { user: d.user, frame }]]) });
+      clientRoom.set(d.clientId, roomId);
+      reply({ errno: 0, data: { room_id: roomId } });
+    } else if (d.method === 'join') {
+      const room = rooms.get(a.room_id);
+      if (!room) { reply({ errno: 1, errmsg: 'room not found' }); return; }
+      const userList = [...room.members.values()].map(m => m.user);
+      room.members.set(d.clientId, { user: d.user, frame });
+      clientRoom.set(d.clientId, a.room_id);
+      notifyOthers(a.room_id, d.clientId, {
+        type: 'aitools_game_joinroom',
+        data: { user_id: d.user.user_id, user_name: d.user.name, name: d.user.name, portrait: d.user.portrait || '' }
+      });
+      reply({ errno: 0, data: { room_id: a.room_id, max_players: room.max,
+                                current_player: room.members.size, user_list: [...userList, d.user] } });
+    } else if (d.method === 'list') {
+      const list = [...rooms.entries()].filter(([, r]) => r.permission === 0)
+        .map(([id, r]) => ({ room_id: id, gamer_num: r.members.size, max_players: r.max }));
+      reply({ errno: 0, data: { list } });
+    } else {
+      reply({ errno: 0, data: {} });
+    }
+  } else if (d.kind === 'send') {
+    const roomId = clientRoom.get(d.clientId);
+    notifyOthers(roomId, d.clientId, {
+      type: 'aitools_game_sendmsg',
+      data: { user_id: d.user.user_id, user_name: d.user.name, msg_data: d.message }
+    });
+  } else if (d.kind === 'exit') {
+    const roomId = clientRoom.get(d.clientId);
+    const room = rooms.get(roomId);
+    if (room) {
+      room.members.delete(d.clientId);
+      notifyOthers(roomId, d.clientId, {
+        type: 'aitools_game_exitroom',
+        data: { user_id: d.user.user_id, user_name: d.user.name, name: d.user.name }
+      });
+    }
+    clientRoom.delete(d.clientId);
+  }
+});
+
+// ================= クライアント生成 =================
+const framesByClient = new Map();
+const clientRoom = new Map();
+
+function fakeSdkSource(clientId, user) {
+  return `
+  (function () {
+    const CLIENT_ID = ${JSON.stringify(clientId)};
+    const USER = ${JSON.stringify(user)};
+    let rpcSeq = 0; const pending = new Map(); let receiveCb = null;
+    window.addEventListener('message', (ev) => {
+      const d = ev.data; if (!d || d.__vt !== 1) return;
+      if (d.kind === 'rpc-result' && pending.has(d.id)) { pending.get(d.id)(d.result); pending.delete(d.id); }
+      else if (d.kind === 'deliver' && receiveCb) receiveCb(d.payload);
+    });
+    function rpc(method, args) {
+      return new Promise((resolve) => {
+        const id = ++rpcSeq; pending.set(id, resolve);
+        parent.postMessage({ __vt: 1, kind: 'rpc', id, method, args, clientId: CLIENT_ID, user: USER }, '*');
+      });
+    }
+    window.AgentSDK = {
+      user: { getMyUserInfo: async () => ({ errno: 0, data: USER }) },
+      room: {
+        create: (p) => rpc('create', p),
+        join: (p) => rpc('join', p),
+        getPublicRoomList: () => rpc('list', {}),
+        getRoomId: async () => ({ room_id: '' }),
+        sendMessage: async (p) => {
+          parent.postMessage({ __vt: 1, kind: 'send', message: p.message, clientId: CLIENT_ID, user: USER }, '*');
+          return { errno: 0 };
+        },
+        receiveMessage: (cb) => { receiveCb = cb; },
+        exit: async () => {
+          parent.postMessage({ __vt: 1, kind: 'exit', clientId: CLIENT_ID, user: USER }, '*');
+          return { errno: 0 };
+        }
+      }
+    };
+  })();`;
+}
+
+let indexHtmlCache = null;
+async function makeClient(clientId, user) {
+  if (!indexHtmlCache) indexHtmlCache = await (await fetch('index.html')).text();
+  const html = indexHtmlCache.replace(
+    /<script src="https:\/\/cdn\.gravity\.place[^"]*"><\/script>/,
+    '<script>' + fakeSdkSource(clientId, user) + '<\/script>');
+  const wrap = document.createElement('div');
+  wrap.className = 'client';
+  wrap.innerHTML = '<h2>' + user.name + ' (id ' + user.user_id + ')</h2>';
+  const frame = document.createElement('iframe');
+  frame.title = user.name;
+  wrap.appendChild(frame);
+  document.getElementById('clients').appendChild(wrap);
+  framesByClient.set(clientId, frame);
+  frame.srcdoc = html;
+  return frame;
+}
+
+// ================= 自動検証 =================
+const logEl = document.getElementById('log');
+let passCount = 0, failCount = 0;
+function log(msg, cls) {
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = msg;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function check(name, cond) {
+  if (cond) { passCount++; log('PASS: ' + name, 'pass'); }
+  else { failCount++; log('FAIL: ' + name, 'fail'); }
+  return !!cond;
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function waitFor(label, fn, timeoutMs) {
+  const limit = timeoutMs || 30000, start = Date.now();
+  while (Date.now() - start < limit) {
+    try { if (fn()) return true; } catch (e) {}
+    await sleep(200);
+  }
+  log('TIMEOUT: ' + label, 'fail'); failCount++;
+  return false;
+}
+const W = (frame) => frame.contentWindow;
+const D = (frame) => frame.contentDocument;
+const ready = (frame) => {
+  const w = W(frame);
+  return w && w.__fallGraGameReady === true && w.MultiplayerManager && w.MapManager && w.MinigameManager;
+};
+
+async function joinViaUi(frame, roomId) {
+  await waitFor('ロビー表示', () => D(frame).getElementById('screen-room').classList.contains('active'));
+  D(frame).getElementById('input-room-id').value = roomId;
+  D(frame).getElementById('btn-join-by-id').click();
+}
+
+async function run() {
+  passCount = 0; failCount = 0;
+  logEl.innerHTML = ''; document.getElementById('clients').innerHTML = '';
+  rooms.clear(); framesByClient.clear(); clientRoom.clear();
+  document.getElementById('summary').textContent = '実行中...';
+  log('仮想クライアントを3人分起動します', 'info');
+
+  const A = await makeClient('A', { name: 'Alice', user_id: 1001, portrait: '' });
+  const B = await makeClient('B', { name: 'Bob', user_id: 1002, portrait: '' });
+  const C = await makeClient('C', { name: 'Carol', user_id: 1003, portrait: '' });
+
+  await waitFor('Aロビー表示', () => D(A).getElementById('screen-room').classList.contains('active'));
+  D(A).getElementById('btn-create-public').click();
+  await waitFor('Aルーム作成', () => W(A).GameState && W(A).GameState.currentRoomId);
+  const roomId = W(A).GameState.currentRoomId;
+  log('仮想ルーム: ' + roomId, 'info');
+
+  await joinViaUi(B, roomId);
+  await joinViaUi(C, roomId);
+  await waitFor('全員ゲーム起動', () => ready(A) && ready(B) && ready(C), 60000);
+  await waitFor('相互に他プレイヤーを認識', () =>
+    W(A).MultiplayerManager.otherPlayers['1002'] && W(A).MultiplayerManager.otherPlayers['1003'] &&
+    W(B).MultiplayerManager.otherPlayers['1001'] && W(C).MultiplayerManager.otherPlayers['1001']);
+  check('入室同期: 3人が互いを認識している',
+    !!(W(A).MultiplayerManager.otherPlayers['1002'] && W(B).MultiplayerManager.otherPlayers['1001']));
+
+  // チャット
+  W(A).sendChatMessage('hello-virtual');
+  await waitFor('チャット受信', () =>
+    (D(B).getElementById('chatLogContent') || {}).textContent?.includes('hello-virtual'));
+  check('チャットが相手に届く',
+    (D(B).getElementById('chatLogContent') || {}).textContent?.includes('hello-virtual'));
+
+  // 位置同期
+  W(A).MultiplayerManager.forceSendPos();
+  await sleep(600);
+  const seen = W(B).MultiplayerManager.otherPlayers['1001'];
+  check('位置同期: 相手のメッシュが存在し座標が有限',
+    !!(seen && seen.mesh && isFinite(seen.mesh.position.x) && isFinite(seen.mesh.position.y)));
+
+  // マップ変更（立体駐車場）: A申請 → B/C承諾
+  W(A).MapManager.listIndex = W(A).MapList.findIndex(m => m.id === 'parking');
+  W(A).MapManager.proposeMapChange();
+  await waitFor('B/Cにマップ申請が届く', () =>
+    W(B).MapManager.state === 'PROPOSING' && W(C).MapManager.state === 'PROPOSING');
+  W(B).MapManager.sendVote(true);
+  W(C).MapManager.sendVote(true);
+  await waitFor('全員が立体駐車場へ切替', () =>
+    [A, B, C].every(f => W(f).MapManager.currentMapId === 'parking' && W(f).mapMesh), 30000);
+  const attrOk = [A, B, C].every(f => {
+    const g = W(f).mapMesh.geometry;
+    return g.attributes.position.count > 0 &&
+      g.attributes.position.count === g.attributes.normal.count &&
+      g.attributes.position.count === g.attributes.color.count;
+  });
+  check('マップ変更: 全員が立体駐車場で地形メッシュが描画可能な状態', attrOk);
+
+  // ネット設置の共有
+  W(A).ItemSystem.mySlotItem = 'net';
+  W(A).ItemSystem.updateSlotUI();
+  W(A).ItemSystem.useItem();
+  await waitFor('ネットが相手に反映', () =>
+    W(B).ItemEffects.activeNets.length >= 1 && W(C).ItemEffects.activeNets.length >= 1);
+  check('ネット設置が他クライアントに反映される', W(B).ItemEffects.activeNets.length >= 1);
+
+  // 途中入室（D）: 現在のマップと既存ネットが同期されるか
+  const Df = await makeClient('D', { name: 'Dave', user_id: 1004, portrait: '' });
+  await joinViaUi(Df, roomId);
+  await waitFor('Dゲーム起動', () => ready(Df), 60000);
+  await waitFor('Dが現在のマップに追従', () => W(Df).MapManager.currentMapId === 'parking', 30000);
+  check('途中入室: 現在のマップ（立体駐車場）に追従する', W(Df).MapManager.currentMapId === 'parking');
+  await waitFor('Dに既存ネットが同期', () => W(Df).ItemEffects.activeNets.length >= 1, 15000);
+  check('途中入室: 既存ネットが同期される', W(Df).ItemEffects.activeNets.length >= 1);
+
+  // ミニゲーム: A申請、B参加、C/D未投票 → 未投票者は観戦
+  const game = W(A).MinigameList.find(g => g.id === 'coin_rush');
+  W(A).MinigameManager.proposeGame(game);
+  await waitFor('ミニゲーム申請が届く', () =>
+    W(B).MinigameManager.state === 'PROPOSING' && W(C).MinigameManager.state === 'PROPOSING');
+  W(B).MinigameManager.sendMyVote(true);
+  await sleep(800);
+  // 受付時間切れを各クライアントで再現する
+  [A, B, C, Df].forEach(f => { try { W(f).MinigameManager.endProposingAndPrepare(); } catch (e) {} });
+  await waitFor('ミニゲーム開始状態へ', () =>
+    ['COUNTDOWN', 'PLAYING'].includes(W(A).MinigameManager.state) &&
+    ['COUNTDOWN', 'PLAYING'].includes(W(B).MinigameManager.state), 30000);
+  check('ミニゲーム: 参加者（A/B）が開始状態になる',
+    ['COUNTDOWN', 'PLAYING'].includes(W(A).MinigameManager.state));
+  await waitFor('未投票者が観戦になる', () => W(C).isSpectatorMode === true, 15000);
+  check('ミニゲーム: 未投票者（C）は観戦扱いになる', W(C).isSpectatorMode === true);
+  check('ミニゲーム: 参加者（B）は観戦にならない', W(B).isSpectatorMode !== true);
+
+  const summary = '結果: PASS ' + passCount + ' / FAIL ' + failCount;
+  log(summary, failCount === 0 ? 'pass' : 'fail');
+  document.getElementById('summary').textContent = summary;
+  document.title = 'DONE ' + summary;
+}
+
+document.getElementById('run').addEventListener('click', () => run().catch(e => log('ERROR: ' + e.message, 'fail')));
+if (new URLSearchParams(location.search).get('autorun') === '1') {
+  run().catch(e => log('ERROR: ' + e.message, 'fail'));
+}
+</script>
+</body>
+</html>
