@@ -373,7 +373,7 @@ window.MinigamePlugins['paint_battle'] = {
                     let yB = l.bottom * bs;
                     let yT = l.top * bs;
 
-                    let c_pXpZ = yT, c_mXpZ = yT, c_pXmZ = yT, c_mXmZ = yT;
+                    let c_pXpZ = yT, c_mXpZ = yT, c_pXmZ = yT, c_mXmZ = yT, c_center = yT;
 
                     if (l.isOdd) {
                         let corners = window.MapGenerator.getCornerHeights(parsedMap, mapW, mapD, x, z, l.top);
@@ -381,6 +381,7 @@ window.MinigamePlugins['paint_battle'] = {
                         c_mXpZ = corners.mXpZ * bs;
                         c_pXmZ = corners.pXmZ * bs;
                         c_mXmZ = corners.mXmZ * bs;
+                        c_center = corners.center * bs;
                     }
 
                     // このレイヤーのテクスチャタイルを初期色で塗る
@@ -398,11 +399,24 @@ window.MinigamePlugins['paint_battle'] = {
                     const v_pXpZ = [px_p, c_pXpZ, pz_p];
                     const v_mXpZ = [px_m, c_mXpZ, pz_p];
 
-                    // 上面は1枚のクアッド。UVでタイル全体を貼る（flipY前提でvを反転）
+                    // 上面のUVでタイル全体を貼る（flipY前提でvを反転）
                     const u0 = tileX / texW, u1 = (tileX + divs) / texW;
                     const vTop = 1 - tileY / texH, vBottom = 1 - (tileY + divs) / texH;
-                    addQuad(v_mXmZ, v_mXpZ, v_pXpZ, v_pXmZ, white,
-                        [[u0, vTop], [u0, vBottom], [u1, vBottom], [u1, vTop]]);
+                    if (l.isOdd) {
+                        // 坂道は通常地形と同じ「中心点への4三角形」で作る。
+                        // 1枚クアッドだと対角線で2方向の角が削れて登れなくなる。
+                        const v_center = [baseX, c_center, baseZ];
+                        const uv_mXmZ = [u0, vTop], uv_pXmZ = [u1, vTop];
+                        const uv_pXpZ = [u1, vBottom], uv_mXpZ = [u0, vBottom];
+                        const uv_center = [(u0 + u1) / 2, (vTop + vBottom) / 2];
+                        addFace(v_mXmZ, v_center, v_pXmZ, white, uv_mXmZ, uv_center, uv_pXmZ);
+                        addFace(v_pXmZ, v_center, v_pXpZ, white, uv_pXmZ, uv_center, uv_pXpZ);
+                        addFace(v_pXpZ, v_center, v_mXpZ, white, uv_pXpZ, uv_center, uv_mXpZ);
+                        addFace(v_mXpZ, v_center, v_mXmZ, white, uv_mXpZ, uv_center, uv_mXmZ);
+                    } else {
+                        addQuad(v_mXmZ, v_mXpZ, v_pXpZ, v_pXmZ, white,
+                            [[u0, vTop], [u0, vBottom], [u1, vBottom], [u1, vTop]]);
+                    }
 
                     // マス情報（判定・スコア・同期用。ジオメトリは持たない）
                     for (let ix = 0; ix < divs; ix++) {
