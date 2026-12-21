@@ -140,14 +140,18 @@ window.MapGenerator = {
 
     // 坂道の四隅（半ブロック単位）。隣接する坂道（前後左右・斜め）と
     // 共有する角は、それぞれの基本の高さの平均に合わせて継ぎ目を滑らかにする。
-    // slopesAt(x,z) はその列の坂道 [{base, dir}] を返す関数。
+    // ただし平均化で坂道の低い側の角が床より持ち上がったり、高い側の角が
+    // 上の面より下がったりすると出入りに段差ができる。そのため、触れる
+    // 坂道のどれかにとって低い角（=底面）なら一番低い値に、高い角
+    // （=底面+2）なら一番高い値に合わせる。低い角と高い角が同時にある
+    // 角だけ平均にする。slopesAt(x,z) はその列の坂道 [{base, dir}] を返す。
     // 共有する角に触れる坂道の集合はどちらのセルから見ても同じなので、
     // 隣り合う坂道同士で角の高さが一致し、段差なくつながる。
     _slopeCornersUnits: function(x, z, baseY, dir, slopesAt) {
         const cornerXZ = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
         return cornerXZ.map(([cx, cz]) => {
             const own = this._slopeCornerUnits(dir, baseY, cx, cz);
-            let sum = own, count = 1;
+            const vals = [{ h: own, base: baseY }];
             for (let dx = -1; dx <= 1; dx++) {
                 for (let dz = -1; dz <= 1; dz++) {
                     if (dx === 0 && dz === 0) continue;
@@ -159,11 +163,16 @@ window.MapGenerator = {
                         const h = this._slopeCornerUnits(
                             n.dir, n.base, cx - 2 * dx, cz - 2 * dz);
                         if (Math.abs(h - own) > 2) continue;
-                        sum += h; count++;
+                        vals.push({ h: h, base: n.base });
                     }
                 }
             }
-            return sum / count;
+            const hasLow = vals.some(v => v.h === v.base);
+            const hasHigh = vals.some(v => v.h === v.base + 2);
+            const heights = vals.map(v => v.h);
+            if (hasLow && !hasHigh) return Math.min(...heights);
+            if (hasHigh && !hasLow) return Math.max(...heights);
+            return heights.reduce((a, b) => a + b, 0) / heights.length;
         });
     },
 
@@ -3705,9 +3714,14 @@ window.updatePlayer = function(delta, ctx = window.mainContext) {
             }
         } else {
             const groundGap = ctx.player.position.y - currentGroundY;
-            if (groundGap > 1.2 && ctx.verticalVelocity <= 0) { 
-                ctx.isJumping = true; 
-                ctx.verticalVelocity = 0; 
+            if (groundGap > 1.2 && ctx.verticalVelocity <= 0) {
+                ctx.isJumping = true;
+                ctx.verticalVelocity = 0;
+            } else if (currentGroundY > ctx.player.position.y) {
+                // 登りは即座に地面へ合わせる。補間で遅れると足が坂道に
+                // 埋まり、壁判定のレイが坂道の下を通って奥の壁に当たって
+                // 坂道の途中で止まってしまう（最下面の段差の正体）。
+                ctx.player.position.y = currentGroundY;
             } else {
                 ctx.player.position.y += (currentGroundY - ctx.player.position.y) * 0.3;
             }
