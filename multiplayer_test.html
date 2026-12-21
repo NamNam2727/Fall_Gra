@@ -251,8 +251,14 @@ async function run() {
     W(B).MapManager.state === 'PROPOSING' && W(C).MapManager.state === 'PROPOSING');
   W(B).MapManager.sendVote(true);
   W(C).MapManager.sendVote(true);
+  // currentMapId は切替開始時点で変わるため、実際に地形が差し替わり
+  // （rawMapData が対象マップを指し、暗転が終わる）まで待つ。
+  // ここで待たないと、直後に置いたネットが切替完了時の clearAll で消える。
   await waitFor('全員が立体駐車場へ切替', () =>
-    [A, B, C].every(f => W(f).MapManager.currentMapId === targetMap && W(f).mapMesh), 30000);
+    [A, B, C].every(f => W(f).MapManager.currentMapId === targetMap && W(f).mapMesh &&
+      W(f).MapGenerator.rawMapData === W(f)['MapData_' + targetMap] &&
+      D(f).getElementById('map-fade-overlay').style.opacity === '0'), 30000);
+  await sleep(1000); // リスポーン後の落下が落ち着くまで待つ
   const attrOk = [A, B, C].every(f => {
     const g = W(f).mapMesh.geometry;
     return g.attributes.position.count > 0 &&
@@ -262,12 +268,17 @@ async function run() {
   check('マップ変更: 全員が' + targetMap + 'で地形メッシュが描画可能な状態', attrOk);
   log('マップ診断: ' + targetMap + ' vertices=' + W(A).mapMesh.geometry.attributes.position.count, 'info');
 
-  // ネット設置の共有
+  // ネット設置の共有。全員スポーン地点に重なっていると、置いた瞬間に
+  // 他プレイヤーが踏んで発動し5秒で消えてしまうため、B/Cを離し、
+  // Aも設置直後（設置者猶予1秒以内）に離れて、未発動のまま同期を見る。
+  [B, C].forEach((f, i) => { if (W(f).player) { W(f).player.position.x += 12 + i * 4; W(f).MultiplayerManager.forceSendPos(); } });
+  await sleep(600);
   W(A).ItemSystem.mySlotItem = 'net';
   W(A).ItemSystem.updateSlotUI();
   log('診断: A slot=' + W(A).ItemSystem.mySlotItem + ' cooling=' + W(A).ItemSystem.isCoolingDown +
       ' spectator=' + !!W(A).isSpectatorMode + ' netsBefore=' + W(A).ItemEffects.activeNets.length, 'info');
   W(A).ItemSystem.useItem();
+  if (W(A).player) { W(A).player.position.x -= 12; W(A).MultiplayerManager.forceSendPos(); }
   await sleep(500);
   log('診断: 使用後 A slot=' + W(A).ItemSystem.mySlotItem + ' A nets=' + W(A).ItemEffects.activeNets.length +
       ' B nets=' + W(B).ItemEffects.activeNets.length + ' C nets=' + W(C).ItemEffects.activeNets.length, 'info');
