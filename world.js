@@ -1518,7 +1518,8 @@ function hideJoystick() {
 // ★アイテムの出現位置を「高さ10（ブロック5個分）以下の場所」に制限
 // ★デバッグや今後の拡張用に、利用可能な全アイテムのリストを追加定義
 // ★出現はルームメンバーから決定的に決まる担当者（ID文字列最小）のみが行う
-// ★取得は担当者承認方式（item_pickup_req → item_pickup / item_pickup_deny）で先着一意化
+// ★取得はラグ対策として取得者側で即時処理し、item_pickup で他者へ共有する
+//   （担当者の承認待ちはしない。同時取得は主張時刻の先着判定で敗者が取り消す）
 // ★初期化は loader の startGame から window.initItemSystem() を呼ぶ（冪等）
 // =====================================
 
@@ -1541,8 +1542,8 @@ window.ItemSystem = {
     canPickup: true,
     isOnNet: false,
 
-    // 取得承認待ち（itemId -> 要求時刻ms）。担当者以外が触れたときに使う
-    pendingPickups: {},
+    // 自分の取得主張（itemId -> {time, item}）。同時取得の先着判定に使う
+    myPickupClaims: {},
     _spawnSeq: 0,
     _loopStarted: false,
     _boundSlotUI: null,
@@ -1578,7 +1579,7 @@ window.ItemSystem = {
             ? String(window.GameState.userInfo.user_id) : 'local';
     },
 
-    // 出現・取得承認の担当者: 自分＋otherPlayers のID文字列が最小の人。
+    // 出現の担当者: 自分＋otherPlayers のID文字列が最小の人。
     // 全クライアントで同じ結果になり、担当者が退出すれば次に小さい人が自動で担当になる。
     // GameState.roomUsers は入室時点の固定リスト（退出者を含む）なので使わない。
     getItemAuthorityId: function() {
@@ -1640,7 +1641,7 @@ window.ItemSystem = {
             this._removeFieldItemMesh(id);
         }
         this.fieldItems = {};
-        this.pendingPickups = {};
+        this.myPickupClaims = {};
 
         if (window.ItemEffects) {
             window.ItemEffects.clearAll();
@@ -1762,67 +1763,73 @@ window.ItemSystem = {
     },
     
     // フィールドアイテムに触れたときの入口。
-    // 担当者なら即時取得、それ以外は担当者へ要求して承認（item_pickup）を待つ。
-    // これにより同時接触でも取得できるのは先着1人だけになる。
+    // ラグ対策として取得者側で即時取得し、主張（item_pickup）を他者へ共有する。
+    // 担当者の受信→送信を待つ承認方式は使わない。同時に触れた場合は
+    // 主張時刻（同点はID文字列）の先着を勝者とし、敗者はスロットを取り消す。
     pickupItem: function(id) {
-        this.requestPickupItem(id);
-    },
-
-    requestPickupItem: function(id) {
         if (id == null) return;
         id = String(id);
-        if (!this.fieldItems[id] || this.pendingPickups[id]) return;
+        if (!this.fieldItems[id]) return;
         if (window.isSpectatorMode) return;
+        if (!this.canHoldItem()) return;
 
-        if (this.isItemAuthority()) {
-            this.grantPickupItem(id, true);
-            return;
-        }
-        this.pendingPickups[id] = Date.now();
+        const claimTime = Date.now();
+        const gottenItem = this.grantPickupItem(id, false);
+        if (!gottenItem) return;
+        this.myPickupClaims[id] = { time: claimTime, item: gottenItem };
         if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
             window.MultiplayerManager.sendData({
-                type: 'item_pickup_req', id: id, userId: this.getMyId()
+                type: 'item_pickup', id: id, userId: this.getMyId(), time: claimTime
             });
         }
     },
 
-    // 担当者が取得要求を裁定する。アイテムが残っていれば先着として承認し、
-    // 無ければ否認を返す（要求側は手元の表示も消す）。
+    // 他者の取得主張を受けたとき。フィールド表示を消し、自分も同じアイテムを
+    // 主張していたら先着判定をして、負けたらスロットの取得を取り消す。
+    handleRemotePickupClaim: function(id, claimerId, claimTime) {
+        if (id == null) return;
+        id = String(id);
+        this._removeFieldItemMesh(id);
+        const mine = this.myPickupClaims[id];
+        if (!mine) return;
+        const theirTime = (typeof claimTime === 'number' && isFinite(claimTime)) ? claimTime : Infinity;
+        const theirId = claimerId == null ? '' : String(claimerId);
+        const iLose = (theirTime < mine.time) ||
+            (theirTime === mine.time && theirId < this.getMyId());
+        if (!iLose) return;
+        delete this.myPickupClaims[id];
+        // 既に使ってしまった分は戻せないが、スロットに残っていれば取り消す
+        if (this.isStackable) {
+            if (this.stackedCount > 0) this.stackedCount--;
+            if (this.stackedCount <= 0) { this.stackedCount = 0; this.mySlotItem = null; }
+        } else if (this.mySlotItem === mine.item) {
+            this.mySlotItem = null;
+            this.stackedCount = 0;
+        }
+        this.updateSlotUI();
+    },
+
+    // 旧バージョン（担当者承認方式）の取得要求への互換応答。
+    // 承認として item_pickup を返し、旧クライアントが取得できるようにする。
     handlePickupRequest: function(id, requesterId) {
         if (!this.isItemAuthority()) return;
-        // 同期中（途中入室直後）は手元の fieldItems が未確定なので裁定しない。
-        // 否認すると要求側だけアイテムが消えるため、要求側のタイムアウト再試行に任せる。
-        if (window.MultiplayerManager && window.MultiplayerManager.isSyncing) return;
         if (id == null || requesterId == null) return;
         id = String(id);
         requesterId = String(requesterId);
-
-        if (requesterId === this.getMyId()) {
-            if (this.fieldItems[id]) this.grantPickupItem(id, true);
-            return;
-        }
-        if (this.fieldItems[id]) {
-            this._removeFieldItemMesh(id);
-            if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
-                window.MultiplayerManager.sendData({
-                    type: 'item_pickup', id: id, userId: requesterId
-                });
-            }
-        } else {
-            if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
-                window.MultiplayerManager.sendData({
-                    type: 'item_pickup_deny', id: id, userId: requesterId
-                });
-            }
+        if (this.myPickupClaims[id]) return; // 自分が先に主張済み
+        this._removeFieldItemMesh(id);
+        if (window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
+            window.MultiplayerManager.sendData({
+                type: 'item_pickup', id: id, userId: requesterId, time: Date.now()
+            });
         }
     },
 
-    // 実際にスロットへ入れる処理（担当者の自己取得／承認受信時のみ呼ぶ）
+    // 実際にスロットへ入れる処理（取得者側で即時呼ぶ）。取得したアイテムIDを返す
     grantPickupItem: function(id, broadcast) {
         if (typeof scene === 'undefined' || !scene) return;
         id = String(id);
         this._removeFieldItemMesh(id);
-        delete this.pendingPickups[id];
 
         let gottenItem = this.forceItemType;
         if (!gottenItem) {
@@ -1842,9 +1849,10 @@ window.ItemSystem = {
 
         if (broadcast && window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
             window.MultiplayerManager.sendData({
-                type: 'item_pickup', id: id, userId: this.getMyId()
+                type: 'item_pickup', id: id, userId: this.getMyId(), time: Date.now()
             });
         }
+        return gottenItem;
     },
 
     remotePickupItem: function(id) {
@@ -1902,24 +1910,16 @@ window.ItemSystem = {
             // 要求者はSDKペイロードの送信者IDを優先（無ければ自己申告値）
             this.handlePickupRequest(msgData.id, senderId != null ? senderId : msgData.userId);
         } else if (msgData.type === 'item_pickup') {
-            const id = msgData.id == null ? null : String(msgData.id);
-            if (id == null) return;
-            const winnerId = msgData.userId == null ? null : String(msgData.userId);
-            const wasPending = !!this.pendingPickups[id];
-            delete this.pendingPickups[id];
-            if (winnerId === this.getMyId() && wasPending) {
-                // 承認された。待っている間にスロットが埋まった／観戦になったら取得は破棄する
-                if (this.canHoldItem() && !window.isSpectatorMode) this.grantPickupItem(id, false);
-                else this.remotePickupItem(id);
+            const claimerId = senderId != null ? senderId : msgData.userId;
+            if (claimerId != null && String(claimerId) === this.getMyId()) {
+                this._removeFieldItemMesh(String(msgData.id));
             } else {
-                this.remotePickupItem(id);
+                this.handleRemotePickupClaim(msgData.id, claimerId, msgData.time);
             }
         } else if (msgData.type === 'item_pickup_deny') {
-            const id = msgData.id == null ? null : String(msgData.id);
-            if (id == null) return;
+            // 旧バージョン互換: 否認を受けたら手元の表示を消す
             if (msgData.userId != null && String(msgData.userId) === this.getMyId()) {
-                delete this.pendingPickups[id];
-                this.remotePickupItem(id);
+                this.remotePickupItem(msgData.id);
             }
         } else {
             if (window.ItemEffects) {
@@ -1936,12 +1936,11 @@ window.ItemSystem = {
 
         if (typeof scene === 'undefined' || !scene) return;
 
-        // 承認待ちが長引いたら（担当者退出・通信ロス）要求を取り下げて再試行可能にする。
-        // 担当者が替わっていれば次の要求は新しい担当者が裁定する。
+        // 取得主張は同時取得の判定用なので、十分時間が経ったら忘れる
         const nowMs = Date.now();
-        for (let pendingId in this.pendingPickups) {
-            if (nowMs - this.pendingPickups[pendingId] > 2000) {
-                delete this.pendingPickups[pendingId];
+        for (let claimId in this.myPickupClaims) {
+            if (nowMs - this.myPickupClaims[claimId].time > 10000) {
+                delete this.myPickupClaims[claimId];
             }
         }
 
@@ -1958,7 +1957,7 @@ window.ItemSystem = {
             itemMesh.position.y = ud.baseY + Math.sin(ud.time) * 0.4;
             itemMesh.rotation.y += delta;
             
-            const canGet = this.canHoldItem() && !this.pendingPickups[id];
+            const canGet = this.canHoldItem();
             
             if (!window.isSpectatorMode && typeof player !== 'undefined' && player && canGet && !this.isCoolingDown && this.canPickup !== false) {
                 const dist = player.position.distanceTo(itemMesh.position);
@@ -2175,10 +2174,20 @@ window.ItemEffects = {
 
             const dist = player.position.distanceTo(bomb.mesh.position);
             if (dist <= maxRadius) {
-                // globals.js の let 変数へはアクセサ経由で書く（window.*代入は効かない）
-                if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(60);
-                if (typeof window.setIsJumping === 'function') window.setIsJumping(true);
-                player.position.y += 2.0; 
+                // 上方へは飛ばさない（天井を貫通して上に行けてしまうため意図的に
+                // 水平方向のみの吹き飛ばし。旧コードの verticalVelocity=60 は
+                // window代入が効かず実質無効だったので、その挙動を維持する）。
+                // 小さな浮き上がりも天井までの余裕がある範囲に制限する。
+                let hop = 2.0;
+                if (window.mapMesh && typeof THREE !== 'undefined') {
+                    const headY = player.position.y + 1.8;
+                    const upRay = new THREE.Raycaster(
+                        new THREE.Vector3(player.position.x, headY, player.position.z),
+                        new THREE.Vector3(0, 1, 0));
+                    const upHits = upRay.intersectObject(window.mapMesh, false);
+                    if (upHits.length > 0) hop = Math.max(0, Math.min(hop, upHits[0].distance - 0.3));
+                }
+                player.position.y += hop;
                 
                 const dir = player.position.clone().sub(bomb.mesh.position);
                 dir.y = 0; 
