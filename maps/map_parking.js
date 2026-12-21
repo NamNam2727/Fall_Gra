@@ -5,7 +5,8 @@
 // blocks: [x,y,z,"full"] / [x,y,z,"slope",dir]
 //   dirは坂道の登り方向（east/west/south/north/northeast/northwest/
 //   southeast/southwest。east=+x、south=+z）。
-//   坂道の上面は低い側=y、高い側=y+1まで斜めに上がる。
+//   fullは半ブロック高さ（1単位）。slopeは1ブロック高さ（2単位）で、
+//   エントリのyが底面。上面は低い側=y、高い側=y+2まで斜めに上がる。
 // =====================================
 
 window.MapData_parking = {size:[28,26,21],blocks:[

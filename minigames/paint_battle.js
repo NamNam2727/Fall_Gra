@@ -408,8 +408,10 @@ window.MinigamePlugins['paint_battle'] = {
                     if (l.isOdd) {
                         // 坂道は通常地形と同じ「中心点への4三角形」で作る。
                         // 1枚クアッドだと対角線で2方向の角が削れて登れなくなる。
-                        // 斜め坂道（8方向）でも角高さは getCornerHeights が返し、
-                        // 4三角形は同一平面になるためUV（64マス）も歪まない。
+                        // 坂道は1ブロック（2単位）上がる。斜め坂道（8方向）でも
+                        // 角高さは getCornerHeights が返し、隣接坂道とは共有角が
+                        // 調整済みで一致する。中心点への4三角形なので、調整で
+                        // 非平面になってもUV（64マス）は各三角形内で線形に貼られる。
                         const v_center = [baseX, c_center, baseZ];
                         const uv_mXmZ = [u0, vTop], uv_pXmZ = [u1, vTop];
                         const uv_pXpZ = [u1, vBottom], uv_mXpZ = [u0, vBottom];

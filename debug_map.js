@@ -9,9 +9,11 @@
 //     blocks: [[x, y, z, "full"], [x, y, z, "slope", "east"], ...]
 //   }
 //   x,z はマス単位（1マス = blockSize = 4）、y,H は半ブロック単位（1単位 = 2ワールド）。
-//   full も slope も1セル = 半ブロック高さ（1単位）。slope は dir の方向へ登る。
+//   full は半ブロック高さ（1単位）。slope は1ブロック高さ（2単位）で、
+//   エントリの y が底面、上面は低い側=y・高い側=y+2 まで斜めに上がる。
 //   full ブラシは1ブロック分として足元セル y と y+1 に full セルを2つ置き、
-//   erase は足元セル1つだけを消す。
+//   slope ブラシは足元 y に slope を1つ置く（y+1 も坂道が占める）。
+//   erase は足元セルのブロックを消す（slope の上半分でも坂道ごと消える）。
 //   dir は8方向: east/west/south/north/northeast/northwest/southeast/southwest
 //   （east=+x, west=-x, south=+z, north=-z）。
 //
@@ -70,6 +72,9 @@
         southwest: 'southwest', sw: 'southwest', '南西': 'southwest'
     };
 
+    // ブロックが占める高さ（半ブロック単位）
+    function blockHeightOf(b) { return (b && b[3] === 'slope') ? 2 : 1; }
+
     function initDebugSystem() {
         if (isDebugInit) return;
         isDebugInit = true;
@@ -114,7 +119,7 @@
         data.blocks.forEach(b => {
             if (!Array.isArray(b)) return;
             W = Math.max(W, b[0] + 1);
-            H = Math.max(H, b[1] + 1); // 全ブロック1単位
+            H = Math.max(H, b[1] + blockHeightOf(b));
             D = Math.max(D, b[2] + 1);
         });
         return { W, H, D };
@@ -142,7 +147,11 @@
         }
         const data = getMapData();
         if (!data) return null;
-        return data.blocks.find(b => Array.isArray(b) && b[0] === x && b[1] === y && b[2] === z) || null;
+        const exact = data.blocks.find(b => Array.isArray(b) && b[0] === x && b[1] === y && b[2] === z);
+        if (exact) return exact;
+        // slope の上半分（底面 y-1）も対象にする
+        const below = data.blocks.find(b => Array.isArray(b) && b[0] === x && b[1] === y - 1 && b[2] === z);
+        return (below && below[3] === 'slope') ? below : null;
     }
 
     // ブロックの設置/削除。type=null で削除。MapGenerator.setBlock があればそれを使う
@@ -415,10 +424,10 @@
         if (!data) return null;
         const dims = resolveDims(data);
         const blocks = normalizeBlocks(data.blocks, false);
-        // size が実ブロックより小さい場合に備え、収まる寸法まで広げる（全ブロック1単位）
+        // size が実ブロックより小さい場合に備え、収まる寸法まで広げる
         blocks.forEach(b => {
             dims.W = Math.max(dims.W, b[0] + 1);
-            dims.H = Math.max(dims.H, b[1] + 1);
+            dims.H = Math.max(dims.H, b[1] + blockHeightOf(b));
             dims.D = Math.max(dims.D, b[2] + 1);
         });
         const id = String(currentMapId()).replace(/[^A-Za-z0-9_$]/g, '_');
@@ -501,7 +510,7 @@
         }
         blocks.forEach(b => {
             W = Math.max(W, b[0] + 1);
-            H = Math.max(H, b[1] + 1); // 全ブロック1単位
+            H = Math.max(H, b[1] + blockHeightOf(b));
             D = Math.max(D, b[2] + 1);
         });
         return { size: [W, H, D], blocks };
@@ -527,7 +536,7 @@
     // 旧形式で奇数桁の最上部だった坂道の登り方向を、隣接セルから推定する（8方向）。
     // 登り側に高い平地・下り側に低い平地がある方向を高く評価する。
     function inferSlopeDir(columns, W, D, x, z, layer) {
-        const high = layer.top, low = high - 1;
+        const high = layer.top + 1, low = layer.top - 1; // 坂道は low から high へ1ブロック上がる
         const layersAt = (nx, nz) =>
             (nx < 0 || nx >= W || nz < 0 || nz >= D) ? null : columns[nx][nz];
         let bestDir = 'east', bestScore = -Infinity;
@@ -579,7 +588,11 @@
             columns[x] = [];
             for (let z = 0; z < D; z++) {
                 columns[x][z] = parseOldCell(rows[x][z]);
-                columns[x][z].forEach(l => { maxTop = Math.max(maxTop, l.top); });
+                columns[x][z].forEach(l => {
+                    // 坂道層の上面は layer.top+1 まで上がる
+                    const t = l.top + ((l.top - l.bottom) % 2 === 1 ? 1 : 0);
+                    maxTop = Math.max(maxTop, t);
+                });
             }
         }
         const blocks = [];
@@ -587,7 +600,8 @@
             for (let z = 0; z < D; z++) {
                 for (const layer of columns[x][z]) {
                     const d = layer.top - layer.bottom;
-                    // 半ブロックごとに1セル。奇数厚（坂道層）は最上セルのみ slope、
+                    // 半ブロックごとに1セル。奇数厚（坂道層）は最上セルに slope
+                    // （底面=layer.top-1、上面は layer.top+1 まで1ブロック上がる）、
                     // それ以外（偶数厚の全セルと坂道層の下部）は full
                     for (let y = layer.bottom; y < layer.top; y++) {
                         if (y === layer.top - 1 && d % 2 === 1) {
@@ -711,7 +725,7 @@
     function showDebugHelp() {
         addDebugLog('<span style="color:#00ffff;">[DEBUG] ブラシ選択: full / slope [向き] / erase（0）' +
             '<br>向きは8方向: east west south north northeast northwest southeast southwest（e/ne/東/北東 等も可、省略時は向いている方向）' +
-            '<br>スロットタップで置く/消す（full=足元 y と y+1 の2セル、slope=足元1セル、erase=足元1セルだけ削除）。export=コピー、trim=余白削除、/dbg_off=終了</span>');
+            '<br>スロットタップで置く/消す（full=足元 y と y+1 の2セル、slope=足元 y から1ブロック上がる坂道、erase=足元ブロック削除）。export=コピー、trim=余白削除、/dbg_off=終了</span>');
     }
 
     // ブラシを選んでスロットに装備する
@@ -900,7 +914,7 @@
     }
 
     // 枠外セルに置けるよう size を広げる。負側に広げた場合は全ブロックの添字をずらす。
-    // heightUnits はブラシが占めるセル数（full=2セル、slope=1セル）。各セルは1単位。
+    // heightUnits はブラシが占める高さ（full/slope とも2単位=1ブロック）。
     // 戻り値: 拡張後の対象セル座標 {x, z}
     function expandMapToFit(cell, heightUnits) {
         const shiftX = cell.x < 0 ? -cell.x : 0;
@@ -943,7 +957,7 @@
         blocks.forEach(b => {
             minX = Math.min(minX, b[0]); maxX = Math.max(maxX, b[0]);
             minZ = Math.min(minZ, b[2]); maxZ = Math.max(maxZ, b[2]);
-            maxTop = Math.max(maxTop, b[1] + 1); // 全ブロック1単位
+            maxTop = Math.max(maxTop, b[1] + blockHeightOf(b));
         });
         const newW = maxX - minX + 1;
         const newD = maxZ - minZ + 1;
@@ -970,7 +984,7 @@
         const { y } = cell;
 
         if (currentBrush.type === 'erase') {
-            // 足元セル1つだけを消す（上下のセルには触らない）
+            // 足元セルのブロックを消す（slope の上半分なら坂道ごと）
             const entry = entryAt(cell.x, y, cell.z);
             if (!entry) {
                 addDebugLog(`<span style="color:#ffaa00;">[DEBUG] (${cell.x}, ${y}, ${cell.z}) には消すブロックがありません</span>`);
@@ -987,17 +1001,20 @@
         }
         const type = currentBrush.type;
         const dir = type === 'slope' ? (currentBrush.dir || facingDir()) : null;
-        // full は1ブロック分として y と y+1 の2セル、slope は y の1セル。
-        // 占めるセルはすべて既存ブロックがあれば置き換える（各セル1単位なので
-        // その上下のセルと重なることはない）。
-        const cellCount = type === 'full' ? 2 : 1;
+        // full は1ブロック分として y と y+1 の2セル、slope は y に1エントリで
+        // y から y+2 まで上がる（y+1 も占める）。重なる既存ブロックは置き換える。
+        const cellCount = 2;
 
         // 枠外ならマップを広げる（添字がずれる場合があるため座標を取り直す。
         // H は最上セル y+cellCount-1 の上面 = y+cellCount まで）
         const { x, z } = expandMapToFit(cell, cellCount);
 
-        for (let i = 0; i < cellCount; i++) {
-            setEntry(x, y + i, z, type, dir);
+        if (type === 'slope') {
+            setEntry(x, y, z, type, dir);
+        } else {
+            for (let i = 0; i < cellCount; i++) {
+                setEntry(x, y + i, z, type, dir);
+            }
         }
         rebuildMeshDirectly();
     }

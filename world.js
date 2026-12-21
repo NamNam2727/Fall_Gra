@@ -14,7 +14,9 @@
 //   x,z はマス単位（1マス = blockSize）、y は半ブロック単位。
 //   坂道の向きは登り方向で8方向:
 //     east/west/south/north/northeast/northwest/southeast/southwest
-//   坂道セルは半ブロックの高さ区間で、登り側が1単位高くなる斜面。
+//   full は半ブロック高さ（1単位）。slope は1ブロック高さ（2単位）で、
+//   エントリの y が底面。上面は低い側 = y、高い側 = y+2 まで斜めに上がり、
+//   上のブロックの上面に接続する（y+1 のセルも坂道が占める）。
 // ==========================================
 
 window.MapGenerator = {
@@ -59,17 +61,31 @@ window.MapGenerator = {
         return cell ? [x, y, z, cell[0], cell[1]] : null;
     },
 
+    // ブロックが占める高さ（半ブロック単位）。slope は1ブロック分。
+    blockHeight: function(type) { return type === 'slope' ? 2 : 1; },
+
     setBlock: function(x, y, z, type, dir) {
         const data = this.rawMapData;
         if (!data || !Array.isArray(data.blocks) || !Array.isArray(data.size)) return false;
         if (x < 0 || z < 0 || y < 0 || x >= data.size[0] || z >= data.size[2]) return false;
-        if (y >= data.size[1]) data.size[1] = y + 1;
-        const i = data.blocks.findIndex(b => b[0] === x && b[1] === y && b[2] === z);
-        if (!type) {
+        const height = type ? this.blockHeight(type) : 1;
+        if (y + height > data.size[1]) data.size[1] = y + height;
+        const removeAt = (rx, ry, rz) => {
+            const i = data.blocks.findIndex(b => b[0] === rx && b[1] === ry && b[2] === rz);
             if (i >= 0) data.blocks.splice(i, 1);
-        } else if (i >= 0) {
-            data.blocks[i] = dir ? [x, y, z, type, dir] : [x, y, z, type];
+            return i >= 0;
+        };
+        if (!type) {
+            // slope の上半分（y-1 が底面）を消す場合も坂道ごと消す
+            if (!removeAt(x, y, z)) {
+                const below = data.blocks.find(b => b[0] === x && b[1] === y - 1 && b[2] === z);
+                if (below && below[3] === 'slope') removeAt(x, y - 1, z);
+            }
         } else {
+            // 占める範囲と重なる既存ブロック（下の slope の上半分含む）は置き換える
+            const below = data.blocks.find(b => b[0] === x && b[1] === y - 1 && b[2] === z);
+            if (below && below[3] === 'slope') removeAt(x, y - 1, z);
+            for (let i = 0; i < height; i++) removeAt(x, y + i, z);
             data.blocks.push(dir ? [x, y, z, type, dir] : [x, y, z, type]);
         }
         this._version++;
@@ -91,18 +107,21 @@ window.MapGenerator = {
                     if (!index.has(x + ',' + y + ',' + z)) { y++; continue; }
                     const bottom = y;
                     let topCell = index.get(x + ',' + y + ',' + z);
-                    while (y + 1 < mapH && index.has(x + ',' + (y + 1) + ',' + z)) {
-                        y++;
-                        topCell = index.get(x + ',' + y + ',' + z);
+                    let top = y + this.blockHeight(topCell[0]);
+                    // slope の上半分（y+1）にはエントリが無いが、上面は y+2。
+                    // その上に接して積まれたブロックは同じレイヤーに含める。
+                    while (top < mapH && index.has(x + ',' + top + ',' + z)) {
+                        topCell = index.get(x + ',' + top + ',' + z);
+                        top += this.blockHeight(topCell[0]);
                     }
                     layers.push({
                         bottom: bottom * 0.5,
-                        top: (y + 1) * 0.5,
-                        val: y + 1 - bottom,
+                        top: top * 0.5,
+                        val: top - bottom,
                         isOdd: topCell[0] === 'slope',
                         slopeDir: topCell[0] === 'slope' ? (topCell[1] || 'east') : null
                     });
-                    y++;
+                    y = top;
                 }
                 parsedMap[x][z] = layers;
             }
@@ -110,14 +129,46 @@ window.MapGenerator = {
         return { parsedMap, mapW, mapD };
     },
 
-    // 坂道セルの角の高さ（ブロック単位）。cx,czは±1。
-    _slopeCornerY: function(dir, baseY, cx, cz) {
+    // 坂道の基本の角の高さ（半ブロック単位）。baseY は底面、cx,cz は ±1。
+    // 1ブロック（2単位）上がる: 低い側 = baseY、中心 = baseY+1、高い側 = baseY+2。
+    // 斜め坂道は低い角 = baseY、隣り合う2角 = baseY+1、高い角 = baseY+2 の平面。
+    _slopeCornerUnits: function(dir, baseY, cx, cz) {
         const d = this.SLOPE_DIRS[dir] || [1, 0];
         const denom = Math.abs(d[0]) + Math.abs(d[1]);
-        return baseY + 0.25 + 0.25 * (d[0] * cx + d[1] * cz) / denom;
+        return baseY + 1 + (d[0] * cx + d[1] * cz) / denom;
     },
 
-    // 互換API: 上面の四隅の高さ。坂道なら向きから正確に、平らなら上面そのまま。
+    // 坂道の四隅（半ブロック単位）。隣接する坂道（前後左右・斜め）と
+    // 共有する角は、それぞれの基本の高さの平均に合わせて継ぎ目を滑らかにする。
+    // slopesAt(x,z) はその列の坂道 [{base, dir}] を返す関数。
+    // 共有する角に触れる坂道の集合はどちらのセルから見ても同じなので、
+    // 隣り合う坂道同士で角の高さが一致し、段差なくつながる。
+    _slopeCornersUnits: function(x, z, baseY, dir, slopesAt) {
+        const cornerXZ = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+        return cornerXZ.map(([cx, cz]) => {
+            const own = this._slopeCornerUnits(dir, baseY, cx, cz);
+            let sum = own, count = 1;
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dz = -1; dz <= 1; dz++) {
+                    if (dx === 0 && dz === 0) continue;
+                    // この角に触れる隣セルだけ（角の方向にあるセル）
+                    if (dx !== 0 && dx !== cx) continue;
+                    if (dz !== 0 && dz !== cz) continue;
+                    for (const n of slopesAt(x + dx, z + dz)) {
+                        if (Math.abs(n.base - baseY) > 2) continue;
+                        const h = this._slopeCornerUnits(
+                            n.dir, n.base, cx - 2 * dx, cz - 2 * dz);
+                        if (Math.abs(h - own) > 2) continue;
+                        sum += h; count++;
+                    }
+                }
+            }
+            return sum / count;
+        });
+    },
+
+    // 互換API: 上面の四隅の高さ（ブロック単位）。坂道なら隣接坂道と
+    // 調整済みの角を、平らなら上面そのままを返す。
     getCornerHeights: function(parsedMap, mapW, mapD, cx, cz, myTop) {
         let slopeDir = null;
         const layers = (parsedMap[cx] && parsedMap[cx][cz]) || [];
@@ -127,13 +178,18 @@ window.MapGenerator = {
         if (!slopeDir) {
             return { pXpZ: myTop, mXpZ: myTop, pXmZ: myTop, mXmZ: myTop, center: myTop };
         }
-        const baseY = myTop - 0.5;
+        const slopesAt = (x, z) => {
+            const ls = (parsedMap[x] && parsedMap[x][z]) || [];
+            return ls.filter(l => l.isOdd).map(l => ({
+                base: Math.round(l.top * 2) - 2, dir: l.slopeDir || 'east'
+            }));
+        };
+        const baseY = Math.round(myTop * 2) - 2;
+        const c = this._slopeCornersUnits(cx, cz, baseY, slopeDir, slopesAt)
+            .map(v => v * 0.5);
         return {
-            pXpZ: this._slopeCornerY(slopeDir, baseY, 1, 1),
-            mXpZ: this._slopeCornerY(slopeDir, baseY, -1, 1),
-            pXmZ: this._slopeCornerY(slopeDir, baseY, 1, -1),
-            mXmZ: this._slopeCornerY(slopeDir, baseY, -1, -1),
-            center: baseY + 0.25
+            mXmZ: c[0], pXmZ: c[1], pXpZ: c[2], mXpZ: c[3],
+            center: (c[0] + c[1] + c[2] + c[3]) / 4
         };
     },
 
@@ -162,29 +218,50 @@ window.MapGenerator = {
         };
 
         const cellAt = (x, y, z) => index.get(x + ',' + y + ',' + z) || null;
+        // 列ごとの坂道一覧（隣接坂道との角調整用）
+        const slopesByColumn = new Map();
+        for (const [key, cell] of index) {
+            if (cell[0] !== 'slope') continue;
+            const [sx, sy, sz] = key.split(',').map(Number);
+            const ck = sx + ',' + sz;
+            if (!slopesByColumn.has(ck)) slopesByColumn.set(ck, []);
+            slopesByColumn.get(ck).push({ base: sy, dir: cell[1] || 'east' });
+        }
+        const slopesAt = (x, z) => slopesByColumn.get(x + ',' + z) || [];
 
         for (const [key, cell] of index) {
             const [x, y, z] = key.split(',').map(Number);
             const type = cell[0], dir = cell[1];
             const px = x - mapW / 2 + 0.5;
             const pz = z - mapD / 2 + 0.5;
-            const yB = y * 0.5, yT = yB + 0.5;
+            const yB = y * 0.5;
+            const yT = yB + this.blockHeight(type) * 0.5;
             const col = type === 'slope' ? colorSlope
                 : ((x + z) % 2 === 0 ? colorEven1 : colorEven2);
             // 四隅: mXmZ, pXmZ, pXpZ, mXpZ
             const cornerXZ = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
-            const topY = cornerXZ.map(([cx, cz]) =>
-                type === 'slope' ? this._slopeCornerY(dir, yB, cx, cz) : yT);
+            const topY = type === 'slope'
+                ? this._slopeCornersUnits(x, z, y, dir, slopesAt).map(v => v * 0.5)
+                : cornerXZ.map(() => yT);
             const top = cornerXZ.map(([cx, cz], i) => [px + cx * 0.5, topY[i], pz + cz * 0.5]);
             const bot = cornerXZ.map(([cx, cz]) => [px + cx * 0.5, yB, pz + cz * 0.5]);
 
-            // 上面: 上に何もなければ描く（坂道は常に描く）
-            const above = cellAt(x, y + 1, z);
-            if (type === 'slope' || !above) {
+            // 上面: 上に何もなければ描く（坂道は常に描く）。
+            // 坂道は隣接調整で非平面になることがあるため中心点への4三角形で張る
+            // （ペイントバトルと同じ形。対角線で角が削れる問題も起きない）。
+            const above = cellAt(x, y + this.blockHeight(type), z);
+            if (type === 'slope') {
+                const center = [px, (topY[0] + topY[1] + topY[2] + topY[3]) / 4, pz];
+                addFace(top[0], center, top[1], col);
+                addFace(top[1], center, top[2], col);
+                addFace(top[2], center, top[3], col);
+                addFace(top[3], center, top[0], col);
+            } else if (!above) {
                 addQuad(top[0], top[3], top[2], top[1], col);
             }
-            // 底面: 下に何もなければ描く
-            if (!cellAt(x, y - 1, z)) {
+            // 底面: 下に何もなければ描く（下の坂道の上半分も「ある」扱い）
+            const below = cellAt(x, y - 1, z);
+            if (!below) {
                 addQuad(bot[0], bot[1], bot[2], bot[3], col);
             }
             // 側面: 4方向（-z, +x, +z, -x）。角インデックスの組と隣セル
@@ -196,23 +273,48 @@ window.MapGenerator = {
             ];
             for (const s of sides) {
                 const neighbor = cellAt(s.nx, y, s.nz);
+                const neighborAbove = cellAt(s.nx, y + 1, s.nz);
+                const neighborBelow = cellAt(s.nx, y - 1, s.nz);
                 if (neighbor && neighbor[0] === 'full' && type === 'full') continue;
-                if (neighbor && neighbor[0] === 'full' && type === 'slope') {
-                    // 坂道の側面は隣のフルブロックに隠れる部分だけ省く:
-                    // 隣がフルなら坂道側面は全面隠れる（坂道はセル内に収まる）
+                // 隣も坂道なら共有する辺の高さが調整済みで一致するので側面は不要
+                if (neighbor && neighbor[0] === 'slope' && type === 'slope') continue;
+                // 坂道の側面が隣のフル2段（1ブロック分）に全面隠れる場合だけ省く
+                if (type === 'slope' && neighbor && neighbor[0] === 'full' &&
+                    neighborAbove && neighborAbove[0] === 'full') continue;
+                if (type === 'full' && neighbor && neighbor[0] === 'slope') {
+                    // 隣の坂道（同じ高さ）の上面より上に出ている部分だけ描く
+                    const nCorners = this._slopeCornersUnits(
+                        s.nx, s.nz, y, neighbor[1] || 'east', slopesAt);
+                    const ca = cornerXZ[s.a], cb = cornerXZ[s.b];
+                    const hA = nCorners[cornerXZ.findIndex(([cx, cz]) =>
+                        cx === (s.nx !== x ? -ca[0] : ca[0]) &&
+                        cz === (s.nz !== z ? -ca[1] : ca[1]))] * 0.5;
+                    const hB = nCorners[cornerXZ.findIndex(([cx, cz]) =>
+                        cx === (s.nx !== x ? -cb[0] : cb[0]) &&
+                        cz === (s.nz !== z ? -cb[1] : cb[1]))] * 0.5;
+                    addPoly([bot[s.b], bot[s.a],
+                        [top[s.a][0], Math.min(Math.max(hA, yB), yT), top[s.a][2]],
+                        top[s.a], top[s.b],
+                        [top[s.b][0], Math.min(Math.max(hB, yB), yT), top[s.b][2]]], col);
                     continue;
                 }
-                if (type === 'full' && neighbor && neighbor[0] === 'slope') {
-                    // 隣の坂道の上面より上に出ている部分だけ描く
-                    const nDir = neighbor[1];
+                if (type === 'full' && neighborBelow && neighborBelow[0] === 'slope' &&
+                    !neighbor) {
+                    // 下の坂道の上半分がこのセルの高さまで伸びている。
+                    // その上面より上に出ている部分だけ描く
+                    const nCorners = this._slopeCornersUnits(
+                        s.nx, s.nz, y - 1, neighborBelow[1] || 'east', slopesAt);
                     const ca = cornerXZ[s.a], cb = cornerXZ[s.b];
-                    // 共有面における隣坂道の角: 自分の角を隣セル座標へ反転
-                    const hA = this._slopeCornerY(nDir, yB, -ca[0] === 0 ? 0 : (s.nx !== x ? -ca[0] : ca[0]), s.nz !== z ? -ca[1] : ca[1]);
-                    const hB = this._slopeCornerY(nDir, yB, s.nx !== x ? -cb[0] : cb[0], s.nz !== z ? -cb[1] : cb[1]);
+                    const hA = nCorners[cornerXZ.findIndex(([cx, cz]) =>
+                        cx === (s.nx !== x ? -ca[0] : ca[0]) &&
+                        cz === (s.nz !== z ? -ca[1] : ca[1]))] * 0.5;
+                    const hB = nCorners[cornerXZ.findIndex(([cx, cz]) =>
+                        cx === (s.nx !== x ? -cb[0] : cb[0]) &&
+                        cz === (s.nz !== z ? -cb[1] : cb[1]))] * 0.5;
                     addPoly([bot[s.b], bot[s.a],
-                        [top[s.a][0], Math.max(hA, yB), top[s.a][2]],
+                        [top[s.a][0], Math.min(Math.max(hA, yB), yT), top[s.a][2]],
                         top[s.a], top[s.b],
-                        [top[s.b][0], Math.max(hB, yB), top[s.b][2]]], col);
+                        [top[s.b][0], Math.min(Math.max(hB, yB), yT), top[s.b][2]]], col);
                     continue;
                 }
                 // 通常の側面（坂道は台形/三角形になる）
