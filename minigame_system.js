@@ -103,10 +103,19 @@ Object.assign(window.MinigameManager, {
     syncState: function(remoteState, targetStartTime, proposal, remoteVotes, targetEndTime) {
         if (this.state !== 'IDLE' && this.state !== 'PROPOSING') return;
 
-        this.currentProposal = proposal;
-        if (remoteVotes && this.currentProposal) this.currentProposal.votes = remoteVotes;
-
         const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+        // 遅れて届いた同期で自分の投票を消さない。既存の投票記録とマージし、
+        // 自分の投票はローカルの myVote を正とする。
+        const prevVotes = (this.currentProposal && this.currentProposal.votes) ? this.currentProposal.votes : {};
+        const prevMyVote = this.myVote;
+        this.currentProposal = proposal;
+        if (this.currentProposal) {
+            this.currentProposal.votes = Object.assign({}, prevVotes, remoteVotes || this.currentProposal.votes || {});
+            if (prevMyVote !== null && prevMyVote !== undefined) {
+                this.currentProposal.votes[myId] = prevMyVote;
+                this.myVote = prevMyVote;
+            }
+        }
 
         if (remoteState === 'PROPOSING') {
             this.state = 'PROPOSING';
@@ -118,7 +127,9 @@ Object.assign(window.MinigameManager, {
                 mgBtn.classList.add('detail-mode');
             }
             
-            if (this.currentProposal.votes && this.currentProposal.votes[myId] === undefined) {
+            if (prevMyVote !== null && prevMyVote !== undefined) {
+                this.myVote = prevMyVote;
+            } else if (this.currentProposal.votes && this.currentProposal.votes[myId] === undefined) {
                 this.myVote = null;
                 if (typeof this.showProposalPopup === 'function') this.showProposalPopup();
             } else if (this.currentProposal.votes) {
