@@ -255,7 +255,12 @@ async function run() {
   // ネット設置の共有
   W(A).ItemSystem.mySlotItem = 'net';
   W(A).ItemSystem.updateSlotUI();
+  log('診断: A slot=' + W(A).ItemSystem.mySlotItem + ' cooling=' + W(A).ItemSystem.isCoolingDown +
+      ' spectator=' + !!W(A).isSpectatorMode + ' netsBefore=' + W(A).ItemEffects.activeNets.length, 'info');
   W(A).ItemSystem.useItem();
+  await sleep(500);
+  log('診断: 使用後 A slot=' + W(A).ItemSystem.mySlotItem + ' A nets=' + W(A).ItemEffects.activeNets.length +
+      ' B nets=' + W(B).ItemEffects.activeNets.length + ' C nets=' + W(C).ItemEffects.activeNets.length, 'info');
   await waitFor('ネットが相手に反映', () =>
     W(B).ItemEffects.activeNets.length >= 1 && W(C).ItemEffects.activeNets.length >= 1);
   check('ネット設置が他クライアントに反映される', W(B).ItemEffects.activeNets.length >= 1);
