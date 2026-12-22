@@ -29,11 +29,9 @@
 //                     置く瞬間に向いている方向。向きだけの入力 e/ne/東/北東 等でも可）
 //   ブラシ装備中にアイテムスロットをタップ（アイテム使用）すると、
 //   自分のいるセルのひとつ真下のセルを変更する。
-//   export            現状のマップデータを map_<id>.js ファイルとして保存を要求する。
+//   export            現状のマップデータ全文をクリップボードへコピーする。
 //                     中身はそのまま maps/map_<id>.js として使える新形式JSコードで、
-//                     保存したファイルを Muse に渡せば適用できる
-//   export copy       旧方式。クリップボードへコピーする（ファイル保存が
-//                     使えない環境向けのフォールバック）
+//                     Muse に貼って渡せば適用できる。ページ遷移はしない
 //   trim              ブロックのない外周の余白を削る
 //   help              操作方法を表示
 //   「マップ入出力」ボタンから import/export ウィンドウも使える。
@@ -424,7 +422,7 @@
     }
 
     // ==========================================
-    // マップエクスポート（ファイル保存が主方式、クリップボードはフォールバック）
+    // マップエクスポート（クリップボードコピーのみ。ページ遷移はしない）
     // ==========================================
     // blocks を検証・重複除去（同じセルは後勝ち）・ソートした配列にする。
     // 不正なエントリがあれば null（import用）。export時は不正分を除いて使うため
@@ -474,16 +472,10 @@
         str += `  ]\n};\n`;
         return {
             id,
-            fileName: `map_${id}.js`,
             text: str,
             dims,
             blockCount: blocks.length
         };
-    }
-
-    function formatBytes(bytes) {
-        if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)}MB`;
-        return `${Math.max(1, Math.round(bytes / 1024))}KB`;
     }
 
     function copyViaExecCommand(text) {
@@ -519,109 +511,17 @@
         return `（${exp.id} size:[${exp.dims.W}, ${exp.dims.H}, ${exp.dims.D}] blocks:${exp.blockCount}）`;
     }
 
-    // 旧方式: クリップボードコピー。成功/失敗をログに出し、Promise<boolean> を返す
+    // クリップボードコピー。成功/失敗をログに出し、Promise<boolean> を返す
     function exportMapToClipboard() {
         const exp = buildMapExport();
         const logResult = (ok) => {
             addDebugLog(ok
                 ? `<span style="color:#00ff00;">マップデータをクリップボードにコピーしました！${exportInfo(exp)}<br>そのまま Muse に貼って渡してください。</span>`
-                : '<span style="color:#ff0000;">コピーに失敗しました。もう一度 export copy するか、「マップ入出力」ボタンのエクスポートを試してください。</span>');
+                : '<span style="color:#ff0000;">コピーに失敗しました。もう一度 export するか、「マップ入出力」ボタンのエクスポートを試してください。</span>');
             return ok;
         };
         if (!exp) return Promise.resolve(logResult(false));
         return copyTextToClipboard(exp.text).then(logResult).catch(() => logResult(false));
-    }
-
-    // Blob + a[download] でファイル保存を要求する。要求できたらバイト数、
-    // この方法が使えない環境では null を返す。
-    // 注意: WebView 側がダウンロードを処理しない場合、ここでは検知できない
-    // （例外も出ない）ため、呼び出し側のログでは「保存を要求しました」と伝える。
-    function downloadTextFile(fileName, text) {
-        if (typeof Blob === 'undefined' || typeof URL === 'undefined' ||
-            typeof URL.createObjectURL !== 'function') {
-            return null;
-        }
-        const blob = new Blob([text], { type: 'text/javascript;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        if (!('download' in a)) {
-            URL.revokeObjectURL(url);
-            return null;
-        }
-        a.href = url;
-        a.download = fileName;
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        // 早すぎる解放でダウンロードが取り消される環境があるため遅らせる
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
-        return blob.size;
-    }
-
-    function isAppleTouchDevice() {
-        const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-        if (/iPhone|iPad|iPod/.test(ua)) return true;
-        // iPadOS は Macintosh を名乗ることがある
-        return /Macintosh/.test(ua) &&
-            typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1;
-    }
-
-    // iPhone/iPad では共有シート経由の「ファイルに保存」が確実なため、
-    // ファイル共有が使える場合はそちらを優先する。
-    // 共有できたらバイト数、使えない環境では null、ユーザーが閉じたら AbortError。
-    async function tryShareMapFile(exp) {
-        if (typeof File === 'undefined' || typeof navigator === 'undefined' ||
-            typeof navigator.canShare !== 'function' ||
-            typeof navigator.share !== 'function') {
-            return null;
-        }
-        let file;
-        try {
-            file = new File([exp.text], exp.fileName, { type: 'text/javascript' });
-        } catch (e) {
-            return null;
-        }
-        if (!navigator.canShare({ files: [file] })) return null;
-        await navigator.share({ files: [file], title: exp.fileName });
-        return file.size;
-    }
-
-    // 主方式: map_<id>.js ファイルとして保存を要求する。
-    // ファイル保存が使えない/失敗した場合はクリップボードコピーへフォールバックする。
-    async function exportMapFile() {
-        const exp = buildMapExport();
-        if (!exp) {
-            addDebugLog('<span style="color:#ff0000;">エクスポートできません。新形式マップが読み込まれていません。</span>');
-            return false;
-        }
-        try {
-            if (isAppleTouchDevice()) {
-                const sharedSize = await tryShareMapFile(exp);
-                if (sharedSize !== null) {
-                    addDebugLog(`<span style="color:#00ff00;">${exp.fileName}（約${formatBytes(sharedSize)}）を共有しました！${exportInfo(exp)}<br>「ファイルに保存」したファイルを Muse に渡してください。</span>`);
-                    return true;
-                }
-            }
-            const size = downloadTextFile(exp.fileName, exp.text);
-            if (size !== null) {
-                addDebugLog(`<span style="color:#00ff00;">${exp.fileName}（約${formatBytes(size)}）の保存を要求しました！${exportInfo(exp)}<br>ダウンロードされたファイルを Muse に渡してください。保存されない場合は「マップ入出力」のコピー（旧方式）を試してください。</span>`);
-                return true;
-            }
-            throw new Error('ファイル保存が使えない環境です');
-        } catch (e) {
-            if (e && e.name === 'AbortError') {
-                // ユーザーが共有シートを閉じただけなので、コピーへは落とさない
-                addDebugLog('<span style="color:#ffaa00;">ファイル保存をキャンセルしました。</span>');
-                return false;
-            }
-            console.warn('[Debug Map] ファイル保存に失敗、クリップボードへフォールバック:', e);
-            const ok = await copyTextToClipboard(exp.text).catch(() => false);
-            addDebugLog(ok
-                ? `<span style="color:#ffaa00;">ファイル保存が使えなかったため、クリップボードにコピーしました。${exportInfo(exp)}<br>そのまま Muse に貼って渡してください。</span>`
-                : '<span style="color:#ff0000;">エクスポートに失敗しました。もう一度 export するか、「マップ入出力」ボタンのエクスポートを試してください。</span>');
-            return ok;
-        }
     }
 
     // ==========================================
@@ -807,8 +707,7 @@
                 <button id="dbg-map-close" style="background:none; border:none; color:white; font-size:20px; cursor:pointer; font-weight:bold;">❌</button>
             </div>
             <button id="dbg-btn-import" style="padding:12px; margin-bottom:10px; background:#4CAF50; color:white; border:none; border-radius:8px; font-weight:bold; cursor:pointer; box-shadow: 0 4px 6px rgba(0,0,0,0.4);">⬇️ マップをインポート</button>
-            <button id="dbg-btn-export" style="padding:12px; background:#2196F3; color:white; border:none; border-radius:8px; font-weight:bold; cursor:pointer; box-shadow: 0 4px 6px rgba(0,0,0,0.4);">⬆️ マップをファイルに保存（エクスポート）</button>
-            <button id="dbg-btn-export-copy" style="padding:8px; margin-top:8px; background:#555; color:white; border:none; border-radius:8px; font-size:12px; cursor:pointer;">クリップボードにコピー（旧方式・保存できない時用）</button>
+            <button id="dbg-btn-export" style="padding:12px; background:#2196F3; color:white; border:none; border-radius:8px; font-weight:bold; cursor:pointer; box-shadow: 0 4px 6px rgba(0,0,0,0.4);">⬆️ マップをクリップボードにコピー（エクスポート）</button>
 
             <div id="dbg-import-area" style="display:none; flex-direction:column; margin-top:15px;">
                 <textarea id="dbg-import-text" rows="8" style="width:100%; background:#111; color:#0f0; font-family:monospace; border:1px solid #555; border-radius:4px; padding:5px; margin-bottom:10px; box-sizing:border-box;" placeholder='window.MapData_default = { size:[W,H,D], blocks:[[x,y,z,"full"],[x,y,z,"slope","east"]] }; の形式で入力（旧・数字列配列も可）'></textarea>
@@ -827,16 +726,11 @@
         });
 
         document.getElementById('dbg-btn-export').addEventListener('click', () => {
-            exportMapFile().then(ok => {
+            exportMapToClipboard().then(ok => {
                 if (ok) win.style.display = 'none'; // 失敗時は開いたままにして再試行できるようにする
             });
         });
 
-        document.getElementById('dbg-btn-export-copy').addEventListener('click', () => {
-            exportMapToClipboard().then(ok => {
-                if (ok) win.style.display = 'none';
-            });
-        });
 
         document.getElementById('dbg-btn-import').addEventListener('click', () => {
             document.getElementById('dbg-import-area').style.display = 'flex';
@@ -873,8 +767,8 @@
             '<br>2=坂道（向き自動。向いている方角に最も近い8方向が登り方向になります）' +
             '<br>アイテムスロットをタップ（使用）すると、自分のいるセルのひとつ真下のセルを変更します' +
             '<br>（1=真下から1ブロック分のフルブロック、2=真下から1ブロック上がる坂道、0=真下のブロック削除）' +
-            '<br>export=現状のマップデータを map_&lt;id&gt;.js ファイルとして保存（Muse にファイルを渡す用）' +
-            '<br>export copy=クリップボードにコピー（旧方式）、trim=余白削除、/dbg_off=終了' +
+            '<br>export=現状のマップデータ全文をクリップボードにコピー（Muse に貼って渡す用）' +
+            '<br>trim=余白削除、/dbg_off=終了' +
             '<br>言葉での選択も可: full / slope [向き] / erase</span>');
     }
 
@@ -900,10 +794,6 @@
         window.sendChatMessage = function(text) {
             const trimmedText = typeof text === 'string' ? text.trim() : text;
             if (window._isDebugMapMode && trimmedText === 'export') {
-                exportMapFile();
-                return; // チャットとしては送信しない
-            }
-            if (window._isDebugMapMode && trimmedText === 'export copy') {
                 exportMapToClipboard();
                 return; // チャットとしては送信しない
             }
