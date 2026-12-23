@@ -2570,7 +2570,7 @@ window.ItemEffects = {
 // ★ 途中入室者向けの「マップ同期レイヤー」のタイムアウト制御を強化
 // ★ 同期完了までの間、画面を覆ってマップを見せない処理を追加
 // ★ ラグ補償（速度計算・予測位置・位置履歴の保存）を追加
-// ★ 修正: Y方向の予測を廃止（ジャンプ時のめり込み防止）、履歴を実際の表示位置に変更
+// ★ Y方向は空中のみ速度+重力で予測し、地面高さ(gy)で下限を切ってめり込みを防ぐ
 // ★ 位置送信の速度に上限・dt下限・テレポート/長時間停止時のリセットを追加
 // ★ 受信例外をログ化し、type検証・未知ユーザーの仮登録・scene未生成時の保留を追加
 // ★ pos_req応答でフィールドアイテムに加え既存ネットも途中入室者へ同期する
@@ -2999,8 +2999,14 @@ window.MultiplayerManager = {
             qy: player.quaternion.y,
             qz: player.quaternion.z,
             qw: player.quaternion.w,
-            vx: vx, // X方向の速度のみ送信
-            vz: vz, // Z方向の速度のみ送信
+            vx: vx, // X方向の速度
+            vz: vz, // Z方向の速度
+            // 上下速度と空中フラグ。受信側がジャンプの上昇・落下を予測して
+            // 頂点が遅れて潰れて見えないようにする(旧クライアントは無視する)。
+            vy: (typeof verticalVelocity !== 'undefined' && isFinite(verticalVelocity)) ? verticalVelocity : 0,
+            air: (typeof isJumping !== 'undefined') ? !!isJumping : false,
+            // 足下の地面の高さ。落下予測が地面を突き抜けないよう受信側で下限に使う。
+            gy: (typeof window.__lastGroundY === 'number' && isFinite(window.__lastGroundY)) ? window.__lastGroundY : player.position.y,
             timestamp: nowTime
         });
 
@@ -3035,7 +3041,11 @@ window.MultiplayerManager = {
             const yDiff = Math.abs(player.position.y - this.lastSentPos.y);
             
             if (dist > 0.05 || yDiff > 0.05) {
-                if (now - this.lastSendTime > this.sendInterval) {
+                // 空中(ジャンプ・落下)は上下の動きが速いので送信間隔を半分にする。
+                // 100ms間隔だと頂点付近のサンプルが少なく、相手画面で緩慢に見える。
+                const airborne = (typeof isJumping !== 'undefined' && isJumping);
+                const interval = airborne ? Math.min(this.sendInterval, 50) : this.sendInterval;
+                if (now - this.lastSendTime > interval) {
                     this.forceSendPos();
                 }
             }
@@ -3046,7 +3056,11 @@ window.MultiplayerManager = {
         for (const id in this.otherPlayers) {
             const p = this.otherPlayers[id];
             if (p.mesh && p.targetPos && p.hasReceivedFirstPos !== false) {
+                const prevY = p.mesh.position.y;
                 p.mesh.position.lerp(p.targetPos, Math.min(1, 15 * delta));
+                // 空中の上下だけは速く寄せる。水平の滑らかさは従来のまま。
+                const yRate = p.remoteAir ? 25 : 15;
+                p.mesh.position.y = prevY + (p.targetPos.y - prevY) * Math.min(1, yRate * delta);
                 if (p.targetQuat) {
                     p.mesh.quaternion.slerp(p.targetQuat, Math.min(1, 12 * delta));
                 }
@@ -3403,8 +3417,10 @@ window.MultiplayerManager = {
             const predictionTime = Math.min(latency, 80);
 
             let vx = isFinite(data.vx) ? data.vx : 0;
-            // vyは受信・予測しない
             let vz = isFinite(data.vz) ? data.vz : 0;
+            // 上下速度(単位/秒)。ジャンプ初速26.8・フライ時32程度を踏まえ頭打ちにする。
+            let vy = isFinite(data.vy) ? Math.max(-50, Math.min(40, data.vy)) : 0;
+            p.remoteAir = !!data.air && Math.abs(vy) > 0.5;
             // 送信側上限と同じ0.2/msで受信側も頭打ちにする（旧クライアント対策）
             const speed = Math.hypot(vx, vz);
             if (speed > 0.2) {
@@ -3412,10 +3428,18 @@ window.MultiplayerManager = {
                 vz = vz / speed * 0.2;
             }
 
-            // ★ 変更: Y座標は受信した実座標(data.y)をそのまま使用
             const predictedX = data.x + vx * predictionTime;
-            const predictedY = data.y;
             const predictedZ = data.z + vz * predictionTime;
+            // Y座標も空中では速度と重力で予測する。予測しないと、送信間隔と
+            // 補間の遅れで頂点が遅れて低く潰れて見える(外部参加者で特に目立った)。
+            // 地面の高さ(gy)が届いていれば、それより下へは予測しない。
+            let predictedY = data.y;
+            if (p.remoteAir) {
+                const pt = predictionTime / 1000;
+                const grav = (typeof gravity !== 'undefined' && isFinite(gravity)) ? gravity : -60.0;
+                predictedY = data.y + vy * pt + 0.5 * grav * pt * pt;
+                if (isFinite(data.gy)) predictedY = Math.max(predictedY, data.gy);
+            }
 
             // targetPosに予測位置をセット (既存のlerpはここに向かう)
             p.targetPos.set(predictedX, predictedY, predictedZ);
@@ -3834,6 +3858,7 @@ window.updatePlayer = function(delta, ctx = window.mainContext) {
     groundInfo = getGroundInfo(terrainMeshes, ctx.player.position, pRadius, myStepHeight);
     currentGroundY = groundInfo.currentGroundY;
     groundNormal = groundInfo.groundNormal;
+    if (!ctx.isDemo) window.__lastGroundY = currentGroundY;
 
     if (ctx.isSpectatorMode) {
         const flySpeed = 20.0;

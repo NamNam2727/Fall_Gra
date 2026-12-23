@@ -607,6 +607,148 @@ async function runExternalSuite() {
   check('マップ変更: 外部参加者がいても確定し、外部も追従する',
     W(E).MapManager.currentMapId === 'parking' && W(F).MapManager.currentMapId === 'parking');
 
+  // アイテム使用の同期: 外部参加者Eのネット・ボムがGRAVITY側と他の外部参加者に届く
+  await sleep(1000); // マップ切替後のリスポーン落下が落ち着くまで待つ
+  [A, B, F].forEach((f, i) => { const pl = getPlayer(f); if (pl) { pl.position.x += 16 + i * 6; W(f).MultiplayerManager.forceSendPos(); } });
+  await sleep(600);
+  W(E).ItemSystem.mySlotItem = 'net';
+  W(E).ItemSystem.updateSlotUI();
+  W(E).ItemSystem.useItem();
+  const ePl = getPlayer(E);
+  if (ePl) { ePl.position.x -= 16; W(E).MultiplayerManager.forceSendPos(); }
+  await waitFor('外部のネットが相手に反映', () =>
+    W(A).ItemEffects.activeNets.length >= 1 && W(B).ItemEffects.activeNets.length >= 1 &&
+    W(F).ItemEffects.activeNets.length >= 1, 15000);
+  check('アイテム: 外部参加者のネット設置が全員に同期される',
+    W(A).ItemEffects.activeNets.length >= 1 && W(F).ItemEffects.activeNets.length >= 1);
+  W(E).ItemSystem.mySlotItem = 'bomb';
+  W(E).ItemSystem.updateSlotUI();
+  W(E).ItemSystem.useItem();
+  await waitFor('外部のボムが相手に反映', () =>
+    W(A).ItemEffects.activeBombs.length >= 1 && W(F).ItemEffects.activeBombs.length >= 1, 10000);
+  check('アイテム: 外部参加者のボム設置が全員に同期される',
+    W(A).ItemEffects.activeBombs.length >= 1 && W(F).ItemEffects.activeBombs.length >= 1);
+  await sleep(3500); // ボムの爆発が終わるまで待ってからミニゲームへ
+
+  // ミニゲーム本参加: 外部参加者も申請・投票・プレイ・スコア・結果まで同期する。
+  // 代表3種(コイン=固有同期+スコア、ペイント=色/塗り同期、クラウン=状態同期)で確認する。
+  const pluginOf = (f, id) => W(f).MinigamePlugins && W(f).MinigamePlugins[id];
+  const idOf = (f) => String(W(f).GameState.userInfo.user_id);
+  async function cleanupMinigame(frames) {
+    frames.forEach(f => {
+      const mgr = W(f).MinigameManager;
+      if (mgr.state === 'PLAYING') { try { mgr.endGame(); } catch (e) {} }
+      if (mgr.state === 'PROPOSING' && mgr.cancelProposal) { try { mgr.cancelProposal('検証の後片付け'); } catch (e) {} }
+      if (mgr.state === 'RESULT' || mgr.state === 'COUNTDOWN') mgr.state = 'IDLE';
+      if (W(f).isSpectatorMode && mgr.exitSpectatorMode) { try { mgr.exitSpectatorMode(); } catch (e) {} }
+    });
+    await sleep(800);
+  }
+  async function runExternalMinigame(id, proposer, voter, spectators, specific) {
+    const frames = [A, B, E, F];
+    const participants = [proposer, voter];
+    log('--- 外部参加ミニゲーム ' + id + ' (申請=' + idOf(proposer) + ' 投票=' + idOf(voter) + ') ---', 'info');
+    const game = W(proposer).MinigameList.find(g => g.id === id);
+    W(proposer).MinigameManager.proposeGame(game);
+    const proposed = await waitFor(id + ' 申請が全員に届く', () =>
+      frames.filter(f => f !== proposer).every(f => W(f).MinigameManager.state === 'PROPOSING'), 20000);
+    check(id + ': 申請がGRAVITY側と外部参加者の全員に届く', proposed);
+    if (!proposed) { await cleanupMinigame(frames); return; }
+    W(voter).MinigameManager.sendMyVote(true);
+    const voteOk = await waitFor(id + ' 投票の伝播', () =>
+      frames.every(f => W(f).MinigameManager.currentProposal &&
+        W(f).MinigameManager.currentProposal.votes[idOf(voter)] === true), 20000);
+    check(id + ': 投票が全員に伝播し分母に数えられる', voteOk);
+    await sleep(300);
+    frames.forEach(f => { try { W(f).MinigameManager.endProposingAndPrepare(); } catch (e) {} });
+    await sleep(300);
+    frames.forEach(f => { W(f).MinigameManager.targetStartTime = Date.now() + 100; });
+    const started = await waitFor(id + ' プレイ開始', () =>
+      participants.every(f => W(f).MinigameManager.state === 'PLAYING' &&
+        pluginOf(f, id) && pluginOf(f, id).isPlaying), 45000);
+    check(id + ': 参加者2人がプレイ開始(外部参加者含む)', started);
+    if (!started) {
+      frames.forEach((f, i) => log('診断 ' + id + ' client' + i + ': state=' + W(f).MinigameManager.state +
+        ' myVote=' + W(f).MinigameManager.myVote + ' spectator=' + !!W(f).isSpectatorMode +
+        ' pluginPlaying=' + !!(pluginOf(f, id) && pluginOf(f, id).isPlaying), 'info'));
+      await cleanupMinigame(frames);
+      return;
+    }
+    await sleep(2500); // 生成・同期が落ち着くまで
+    await waitFor(id + ' 未投票者が観戦になる', () =>
+      spectators.every(f => W(f).isSpectatorMode === true), 10000);
+    check(id + ': 未投票者は観戦になる', spectators.every(f => W(f).isSpectatorMode === true));
+    check(id + ': 参加者は観戦にならない', participants.every(f => W(f).isSpectatorMode !== true));
+    if (specific) await specific();
+    frames.forEach(f => {
+      const pl = pluginOf(f, id); if (pl) pl.remainTime = 0.05;
+      W(f).MinigameManager.targetEndTime = Date.now() + 100;
+    });
+    const ended = await waitFor(id + ' リザルト表示', () =>
+      participants.every(f => W(f).MinigameManager.state === 'RESULT'), 30000);
+    check(id + ': 時間切れでリザルトへ', ended);
+    const partIds = participants.map(idOf);
+    const specIds = spectators.map(idOf);
+    const resultOk = participants.every(f => {
+      const rd = W(f).MinigameManager.resultData || [];
+      return partIds.every(pid => rd.some(d => String(d.id) === pid)) &&
+        specIds.every(sid => !rd.some(d => String(d.id) === sid));
+    });
+    check(id + ': 結果に参加者だけが入る(外部参加者含む)', resultOk);
+    await cleanupMinigame(frames);
+  }
+
+  // GRAVITY申請 -> 外部投票(コイン固有同期とスコアがGRAVITY側へ届く)
+  await runExternalMinigame('coin_rush', A, E, [B, F], async () => {
+    const pa = pluginOf(A, 'coin_rush'), pe = pluginOf(E, 'coin_rush');
+    check('coin_rush: コイン配置がGRAVITY側と外部で一致',
+      Object.keys(pa.coins || {}).length > 0 &&
+      Object.keys(pa.coins).length === Object.keys(pe.coins).length);
+    const coinId = Object.keys(pe.coins)[0];
+    pe.pickupCoin(coinId);
+    await waitFor('外部のコイン取得がGRAVITY側へ', () =>
+      pa.coinClaims[coinId] && String(pa.coinClaims[coinId].userId) === extId() &&
+      (W(A).MinigameManager.resultData || []).some(d => String(d.id) === extId() && d.scoreValue >= 1), 15000);
+    check('coin_rush: 外部参加者のコイン取得とスコアがGRAVITY側に同期される',
+      !!(pa.coinClaims[coinId] && String(pa.coinClaims[coinId].userId) === extId()));
+  });
+
+  // 外部申請 -> GRAVITY投票(ペイントの色・塗りがGRAVITY側へ届く)
+  check('ミニゲーム申請ボタンが外部参加者にも表示される',
+    !!D(E).getElementById('minigame-btn') &&
+    D(E).getElementById('minigame-btn').style.display !== 'none');
+  await runExternalMinigame('paint_battle', E, A, [B, F], async () => {
+    const pa = pluginOf(A, 'paint_battle'), pe = pluginOf(E, 'paint_battle');
+    check('paint_battle: マス数と色がGRAVITY側と外部で一致・重複なし',
+      pa.cells.length > 0 && pa.cells.length === pe.cells.length &&
+      pa.myColorIndex >= 0 && pe.myColorIndex >= 0 && pa.myColorIndex !== pe.myColorIndex);
+    const ids = pe.cells.slice(0, 10).map(c => c.id);
+    ids.forEach(cid => { pe.cells[cid].owner = extId(); pe.paintBuffer.push(cid); });
+    pe.flushPaintBuffer();
+    await waitFor('外部の塗りがGRAVITY側へ', () =>
+      pa.cells[ids[0]].owner === extId(), 15000);
+    check('paint_battle: 外部参加者の塗りがGRAVITY側に同期される',
+      pa.cells[ids[0]].owner === extId());
+  });
+
+  // GRAVITY申請 -> もう1人の外部が投票(クラウン状態とスコア応答が届く)
+  await runExternalMinigame('crown_chase', A, F, [B, E], async () => {
+    const pa = pluginOf(A, 'crown_chase'), pf = pluginOf(F, 'crown_chase');
+    check('crown_chase: 王冠状態がGRAVITY側と外部で一致',
+      !!pa.crownState && pa.crownState === pf.crownState &&
+      Math.abs(pa.crownPos.x - pf.crownPos.x) < 0.01 &&
+      Math.abs(pa.crownPos.z - pf.crownPos.z) < 0.01);
+    const fDataOnA = (W(A).MinigameManager.resultData || []).find(d => String(d.id) === fId());
+    if (fDataOnA) fDataOnA.currentScoreText = ''; // 初期値(計算中...)で誤って通らないようにする
+    W(F).MinigameManager.replyMyScore();
+    await waitFor('外部のスコア応答がGRAVITY側へ', () =>
+      (W(A).MinigameManager.resultData || []).some(d =>
+        String(d.id) === fId() && d.currentScoreText), 15000);
+    check('crown_chase: 外部参加者のスコア応答がGRAVITY側に同期される',
+      (W(A).MinigameManager.resultData || []).some(d =>
+        String(d.id) === fId() && d.currentScoreText));
+  });
+
   // GRAVITY外ローカル起動: 招待アドレスなしで開き、名前+アイコン画面のあと
   // ロビーの「ローカルでプレイ」から1人用で始まること(通信なし)。
   async function makeRawClient(title, src) {

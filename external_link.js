@@ -9,26 +9,38 @@
 //  - GRAVITY内プレイヤー: 今まで通りSDKで通信し、並行してCloudflareへも接続する。
 //    自分の送信はSDKへ送ったうえで、Cloudflareへも投げる(返事は待たない)。
 //    Cloudflare側が外部参加者へだけ届けるので、GRAVITY同士の通信は今までと変わらない。
-//  - 外部参加者: Cloudflareだけに接続する。移動とチャットを送り、
-//    他の人の移動・チャット・マップ変更などを受け取る。
+//  - 外部参加者: Cloudflareだけに接続する。移動・チャット・ミニゲームの
+//    申請/投票/スコア/固有同期・アイテム使用を送り、他の人のそれらと
+//    マップ変更などを受け取る(マップ変更の申請だけは外部からはしない)。
 //  - Cloudflareが落ちてもGRAVITY内のプレイはそのまま続く(外部だけ切れる)。
 //
-// 試作範囲: 外部参加者は歩き回ってチャットできる。ミニゲーム申請・投票には参加しない。
+// 外部参加者もミニゲームに本参加できる(申請・投票・プレイ・結果まで同期)。
 // =====================================
 
 (function () {
     const LINK_WS = window.__fallGraLinkWs || 'wss://fall-gras-link.namnam2727.workers.dev/ws';
 
+    // ミニゲーム同期一式(申請・投票・カウントダウン・スコア・固有同期・観戦)
+    const MINIGAME_TYPES = [
+        'mg_propose', 'mg_vote', 'mg_vote_request', 'mg_cancel', 'mg_ready',
+        'mg_sync_state', 'mg_spectator', 'mg_update_score', 'mg_request_score',
+        'mg_reply_score', 'mg_plugin_sync'
+    ];
+    const ITEM_TYPES = [
+        'item_spawn', 'item_pickup', 'item_pickup_req', 'item_pickup_deny',
+        'item_net', 'item_net_trigger', 'item_bomb'
+    ];
     // GRAVITY側から外部参加者へ中継するもの(Worker側の許可リストと合わせる)
     const RELAY_TYPES = new Set([
-        'move', 'chat', 'pos_req', 'mg_spectator',
-        'map_propose', 'map_vote', 'map_cancel', 'map_sync_current',
-        'item_spawn', 'item_pickup', 'item_net', 'item_net_trigger', 'item_bomb'
+        'move', 'chat', 'pos_req', ...MINIGAME_TYPES, ...ITEM_TYPES,
+        'map_propose', 'map_vote', 'map_cancel', 'map_sync_current'
     ]);
-    // 外部参加者が送れるもの
-    const EXTERNAL_SEND_TYPES = new Set(['move', 'chat', 'pos_req', 'mg_spectator']);
+    // 外部参加者が送れるもの(マップ変更の申請・投票だけは外部からはしない)
+    const EXTERNAL_SEND_TYPES = new Set([
+        'move', 'chat', 'pos_req', ...MINIGAME_TYPES, ...ITEM_TYPES
+    ]);
 
-    const externalIds = new Set(); // 外部参加者のuid(投票の分母から外すために使う)
+    const externalIds = new Set(); // 外部参加者のuid(マップ変更投票の分母から外すために使う)
     window.__isExternalPlayerId = function (id) { return externalIds.has(String(id)); };
 
     let ws = null;
@@ -235,8 +247,6 @@
             log('<span style="color:#ffaaaa;">GRAVITY側のプレイヤーが全員退出したため、部屋が閉じました。</span>');
         } else if (msg.kind === 'game') {
             if (!msg.data || typeof msg.data.type !== 'string') return;
-            // 外部参加者はミニゲームの申請・投票を受け取らない(今回の試作範囲外)
-            if (isExternal() && msg.data.type.startsWith('mg_') && msg.data.type !== 'mg_spectator') return;
             if (typeof window.onMultiplayerMessage === 'function') {
                 window.onMultiplayerMessage({
                     type: 'aitools_game_sendmsg',
@@ -358,16 +368,12 @@
         updateJoinCodeUI();
     }
 
-    // 外部参加者はミニゲーム申請・マップ変更申請をしないので、そのボタンを隠す。
+    // 外部参加者はマップ変更の申請をしないので、そのボタンだけ隠す。
+    // ミニゲーム申請ボタンは外部参加者も使える。
     function hideProposeButtonsForExternal() {
         if (!isExternal()) return;
         const mapBtn = document.getElementById('map-change-btn');
         if (mapBtn) mapBtn.style.display = 'none';
-        document.querySelectorAll('div, button').forEach((el) => {
-            if (el.childElementCount === 0 && el.innerText === 'ミニゲーム') {
-                el.style.display = 'none';
-            }
-        });
     }
 
     window.initExternalLink = function () {
