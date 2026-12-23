@@ -605,14 +605,18 @@ window.initChatSystem = function() {
     renderShortcuts();
     
     if (window.GameState && window.GameState.isHost && window.GameState.currentRoomId && !window.GameState.isLocalMode) {
+        // 4桁入室コードはCloudflare接続後に発行され、external_link.js が知らせる。
+        // 発行されなかった場合(Cloudflare障害時など)は英字コードを案内する。
         setTimeout(() => {
+            if (window.__joinCodeAnnounced) return;
+            window.__joinCodeAnnounced = true;
             const roomId = window.GameState.currentRoomId;
-            const joinCode = window.RoomCode ? window.RoomCode.encode(roomId) : null;
+            const joinCode = window.__joinCode4 || (window.RoomCode ? window.RoomCode.encode(roomId) : null);
             const codeText = joinCode
                 ? `入室コードは「${joinCode}」です。<br>右側のメンバーリストから入室コードをコピーすることが可能です。`
                 : `ルームIDは「${roomId}」です。<br>右側のメンバーリストからルームIDをコピーすることが可能です。`;
             window.addLog(`<span style="color:#00ffff; font-size:13px; display:block; padding: 4px; border: 1px solid rgba(0,255,255,0.5); border-radius: 4px; background: rgba(0,255,255,0.1);">新規ルームを作成しました。<br>${codeText}</span>`, 'sys');
-        }, 2000); 
+        }, 5000);
     }
 };
 

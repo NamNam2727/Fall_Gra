@@ -333,14 +333,14 @@ async function run() {
 
 // ================= 外部参加検証 =================
 // A/Bは仮想GRAVITYクライアント(Cloudflareへも二重接続する)、
-// 外部参加者は短い入室コードでCloudflareだけに接続する実クライアント。
-// B(GRAVITY側)も同じ入室コードでロビーから入室する。
+// 外部参加者は4桁入室コードでCloudflareだけに接続する実クライアント。
+// B(GRAVITY側)も同じ4桁コードでロビーから入室する。
 async function runExternalSuite() {
   passCount = 0; failCount = 0; clientErrors.length = 0;
   logEl.innerHTML = ''; document.getElementById('clients').innerHTML = '';
   rooms.clear(); framesByClient.clear(); clientRoom.clear();
   document.getElementById('summary').textContent = '実行中...';
-  log('外部参加検証: GRAVITY側2人 + 入室コードの外部参加者1人', 'info');
+  log('外部参加検証: GRAVITY側2人 + 4桁コードの外部参加者1人', 'info');
 
   const A = await makeClient('A', { name: 'Alice', user_id: 1001, portrait: '' });
   const B = await makeClient('B', { name: 'Bob', user_id: 1002, portrait: '' });
@@ -349,13 +349,18 @@ async function runExternalSuite() {
   await waitFor('Aルーム作成', () => W(A).GameState && W(A).GameState.currentRoomId);
   const roomId = W(A).GameState.currentRoomId;
   await waitFor('Aゲーム起動', () => ready(A), 60000);
-  // 入室コードは数字ルームIDの短縮表現で、ゲーム側だけで変換できる
-  await waitFor('入室コード表示', () => W(A).ExternalLink && W(A).ExternalLink.getJoinCode(), 30000);
-  const joinCode = W(A).ExternalLink.getJoinCode();
-  check('入室コードがルームIDより短い', !!joinCode && joinCode.length < roomId.length);
-  check('入室コードを展開すると元のルームIDに戻る',
-    W(A).RoomCode && W(A).RoomCode.decode(joinCode) === roomId);
-  log('ルームID: ' + roomId + ' (' + roomId.length + '桁) -> 入室コード: ' + joinCode + ' (' + (joinCode||'').length + '文字)', 'info');
+  // 4桁コードはGRAVITY側が接続した時にCloudflare台帳が発行する
+  await waitFor('4桁コード発行', () => W(A).ExternalLink && W(A).ExternalLink.getJoinCode4(), 30000);
+  const joinCode = W(A).ExternalLink.getJoinCode4();
+  check('4桁コードが発行される', /^[0-9]{4}$/.test(joinCode || ''));
+  // 英字コードはフォールバックとして残り、ゲーム側だけで変換できる
+  const alphaCode = W(A).ExternalLink.getJoinCode();
+  check('英字コードを展開すると元のルームIDに戻る',
+    W(A).RoomCode && W(A).RoomCode.decode(alphaCode) === roomId);
+  // 4桁コードを照会すると元のルームIDが返る
+  const resolved = await W(A).resolveShortCode(joinCode);
+  check('4桁コード照会でルームIDが返る', resolved.roomId === roomId);
+  log('ルームID: ' + roomId + ' (' + roomId.length + '桁) -> 4桁コード: ' + joinCode + ' / 英字コード: ' + alphaCode, 'info');
 
   // 外部からは部屋を作成できない: GRAVITY側がいないIDでは接続できない
   const badWsResult = await new Promise((resolve) => {
@@ -367,10 +372,10 @@ async function runExternalSuite() {
   });
   check('外部からはGRAVITY不在の部屋を作成・入室できない', badWsResult !== 'opened');
 
-  // B(GRAVITY側)も同じ短い入室コードでロビーから入室する
+  // B(GRAVITY側)も同じ4桁コードでロビーから入室する
   await joinViaUi(B, joinCode);
   await waitFor('A/Bゲーム起動', () => ready(A) && ready(B), 60000);
-  check('GRAVITY側も入室コードで入室できる', W(B).GameState.currentRoomId === roomId);
+  check('GRAVITY側も4桁コードで入室できる', W(B).GameState.currentRoomId === roomId);
   await sleep(2000); // Cloudflareへの二重接続が張られるまで待つ
 
   const wrap = document.createElement('div');
@@ -383,7 +388,7 @@ async function runExternalSuite() {
   E.src = 'index.html?code=' + encodeURIComponent(joinCode) + '&name=Outside&v=' + Date.now();
 
   await waitFor('外部参加者のゲーム起動', () => ready(E) && W(E).GameState.isExternal, 60000);
-  check('外部参加者が入室コードで入室できる', !!(W(E).GameState && W(E).GameState.isExternal));
+  check('外部参加者が4桁コードで入室できる', !!(W(E).GameState && W(E).GameState.isExternal));
 
   const extId = () => String(W(E).GameState.userInfo.user_id);
   await waitFor('GRAVITY側が外部参加者を認識', () =>

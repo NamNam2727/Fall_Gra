@@ -2617,7 +2617,7 @@ window.MultiplayerManager = {
         copyBtn.addEventListener('click', () => {
             const roomId = window.GameState ? window.GameState.currentRoomId : '';
             if (!roomId || window.GameState.isLocalMode) return;
-            const joinCode = window.RoomCode ? window.RoomCode.encode(roomId) : null;
+            const joinCode = window.__joinCode4 || (window.RoomCode ? window.RoomCode.encode(roomId) : null);
 
             const textArea = document.createElement("textarea");
             textArea.value = joinCode || roomId;
@@ -2786,7 +2786,7 @@ window.MultiplayerManager = {
             const roomInfoArea = document.getElementById('member-room-info');
             const roomIdText = document.getElementById('member-room-id-text');
             if (window.GameState && window.GameState.currentRoomId && !window.GameState.isLocalMode) {
-                const joinCode = window.RoomCode ? window.RoomCode.encode(window.GameState.currentRoomId) : null;
+                const joinCode = window.__joinCode4 || (window.RoomCode ? window.RoomCode.encode(window.GameState.currentRoomId) : null);
                 roomIdText.innerText = joinCode || window.GameState.currentRoomId;
                 roomInfoArea.style.display = 'flex';
             } else {

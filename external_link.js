@@ -1,9 +1,10 @@
 // =====================================
 // external_link.js
-// GRAVITYアプリ外の人が短い入室コードで部屋に参加するための橋渡し(二重接続方式)。
-//  部屋の作成はGRAVITY内プレイヤーが部屋に入った時だけ行われる。
-//  入室コードは数字ルームIDの短縮表現(32進数)で、変換・展開はゲーム側で完結する。
-//  GRAVITY側・ブラウザ側どちらもそのコードで入室できる。
+// GRAVITYアプリ外の人が4桁入室コードで部屋に参加するための橋渡し(二重接続方式)。
+//  部屋の作成と4桁コード発行はGRAVITY内プレイヤーが部屋に入った時だけ行われる。
+//  Cloudflareの台帳が「4桁コード -> ルームID」を覚え、部屋主は不要。
+//  英字コード(数字ルームIDの32進数表現)はフォールバックとして残り、
+//  変換・展開はゲーム側で完結するのでCloudflareが落ちても使える。
 //
 //  - GRAVITY内プレイヤー: 今まで通りSDKで通信し、並行してCloudflareへも接続する。
 //    自分の送信はSDKへ送ったうえで、Cloudflareへも投げる(返事は待たない)。
@@ -35,7 +36,9 @@
     let reconnectTimer = null;
     let reconnectCount = 0;
     let stopped = false;
-    let joinCode = null; // 数字ルームIDから変換した短い入室コード
+    let joinCode = null; // 数字ルームIDから変換した英字コード(フォールバック)
+    let joinCode4 = null; // Cloudflare台帳が発行した4桁入室コード(主表示)
+    let codeAnnounced = false;
 
     function state() { return window.GameState || {}; }
     function isExternal() { return !!state().isExternal; }
@@ -155,9 +158,26 @@
         }
     }
 
+    function setJoinCode4(code) {
+        if (!code || !/^[0-9]{4}$/.test(String(code))) return;
+        joinCode4 = String(code);
+        window.__joinCode4 = joinCode4;
+        updateJoinCodeUI();
+        const memberText = document.getElementById('member-room-id-text');
+        if (memberText) memberText.innerText = joinCode4;
+        if (!isExternal() && !codeAnnounced) {
+            codeAnnounced = true;
+            window.__joinCodeAnnounced = true;
+            log(`<span style="color:#00ffff;">入室コードは「${joinCode4}」です。右側のメンバーリストからコピーできます。</span>`);
+        }
+    }
+
     function handleLinkMessage(msg) {
         if (msg.kind === 'welcome') {
+            if (msg.code) setJoinCode4(msg.code);
             (msg.roster || []).forEach(addRemotePlayer);
+        } else if (msg.kind === 'code') {
+            setJoinCode4(msg.code);
         } else if (msg.kind === 'join') {
             addRemotePlayer(msg.user);
             if (msg.user && msg.user.role === 'external') {
@@ -226,11 +246,12 @@
         const codeEl = document.getElementById('external-join-code');
         const copyBtn = document.getElementById('external-join-copy');
         const noteEl = document.getElementById('external-join-note');
-        if (codeEl && joinCode) codeEl.innerText = joinCode;
-        if (copyBtn && joinCode) copyBtn.style.display = '';
-        if (noteEl && joinCode) {
+        const displayCode = joinCode4 || joinCode;
+        if (codeEl && displayCode) codeEl.innerText = displayCode;
+        if (copyBtn && displayCode) copyBtn.style.display = '';
+        if (noteEl && displayCode) {
             noteEl.innerText = 'このコードを伝えると、GRAVITY内でもアプリ外のブラウザでも入室できます。';
-        } else if (codeEl && !joinCode) {
+        } else if (codeEl && !displayCode) {
             codeEl.innerText = String(state().currentRoomId || '');
             codeEl.style.fontSize = '14px';
             if (noteEl) noteEl.innerText = 'ルームIDを伝えて入室してもらってください。';
@@ -239,7 +260,7 @@
 
     function setupInviteUI() {
         if (isExternal() || state().isLocalMode) return;
-        // コードは数字ルームIDからその場で変換する(Cloudflare不要)
+        // 英字コードは数字ルームIDからその場で変換する(Cloudflare不要のフォールバック)
         if (window.RoomCode) joinCode = window.RoomCode.encode(state().currentRoomId);
         // メンバーリスト上部(world.js)で入室コードの表示・コピーをするようになったため、
         // 同じコードの招待エリアは重ねて作らない
@@ -267,9 +288,10 @@
 
         const copyBtn = area.querySelector('#external-join-copy');
         copyBtn.addEventListener('click', () => {
-            if (!joinCode) return;
+            const displayCode = joinCode4 || joinCode;
+            if (!displayCode) return;
             const textArea = document.createElement('textarea');
-            textArea.value = joinCode;
+            textArea.value = displayCode;
             textArea.style.position = 'fixed';
             textArea.style.left = '-9999px';
             document.body.appendChild(textArea);
@@ -314,6 +336,7 @@
 
     window.ExternalLink = {
         isExternalId: function (id) { return externalIds.has(String(id)); },
-        getJoinCode: function () { return joinCode; }
+        getJoinCode: function () { return joinCode; },
+        getJoinCode4: function () { return joinCode4; }
     };
 })();
