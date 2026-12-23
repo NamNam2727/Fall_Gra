@@ -399,12 +399,23 @@ async function runExternalSuite() {
   check('入室同期: 外部参加者がGRAVITY側2人を認識する',
     !!(W(E).MultiplayerManager.otherPlayers['1001'] && W(E).MultiplayerManager.otherPlayers['1002']));
 
+  // 全員のCloudflare接続が開いていることを確認してから照合する。
+  // (切断・再接続中に送ると、再接続後の送信キューで届くまで時間がかかる)
+  const linkDiag = (f) => { try { return W(f).ExternalLink.getDiagnostics(); } catch (e) { return null; } };
+  await waitFor('全員の外部接続が開いている', () =>
+    [A, B, E].every(f => { const d = linkDiag(f); return d && d.readyState === 1; }), 30000);
+  log('診断: link A=' + JSON.stringify(linkDiag(A)) + ' B=' + JSON.stringify(linkDiag(B)) +
+      ' E=' + JSON.stringify(linkDiag(E)), 'info');
+
   // チャット: 外部 -> GRAVITY、GRAVITY -> 外部
   W(E).sendChatMessage('hello-from-outside');
   await waitFor('外部チャット受信', () =>
     (D(A).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside'), 15000);
   check('チャット: 外部からGRAVITY側へ届く',
     (D(A).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside'));
+  log('診断: 外部チャット後 link A=' + JSON.stringify(linkDiag(A)) +
+      ' E=' + JSON.stringify(linkDiag(E)) +
+      ' B受信=' + ((D(B).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside')), 'info');
   W(A).sendChatMessage('hello-from-gravity');
   await waitFor('GRAVITYチャット受信', () =>
     (D(E).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-gravity'), 15000);

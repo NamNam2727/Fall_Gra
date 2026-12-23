@@ -36,6 +36,11 @@
     let reconnectTimer = null;
     let reconnectCount = 0;
     let stopped = false;
+    // 接続が切れている間に送ろうとした分を捨てず、再接続後に流す。
+    // (切断中に送ったチャットや移動がそのまま消えるのを防ぐ)
+    const pendingSends = [];
+    let lastSendAt = 0;
+    let lastRecvAt = 0;
     let joinCode = null; // 数字ルームIDから変換した英字コード(フォールバック)
     let joinCode4 = null; // Cloudflare台帳が発行した4桁入室コード(主表示)
     let codeAnnounced = false;
@@ -78,12 +83,23 @@
         socket.addEventListener('open', () => {
             reconnectCount = 0;
             if (heartbeatTimer) clearInterval(heartbeatTimer);
+            // タイマーが間引かれる環境でもWorker側の無通信切断に当たらないよう短めに送る
             heartbeatTimer = setInterval(() => {
                 if (socket.readyState === WebSocket.OPEN) {
                     try { socket.send(JSON.stringify({ kind: 'ping' })); } catch (e) {}
                 }
-            }, 25000);
-            // 入室直後に自分の位置と現在の状況を共有し合う
+            }, 10000);
+            // 切断中に溜まった送信を流す
+            while (pendingSends.length > 0 && socket.readyState === WebSocket.OPEN) {
+                const data = pendingSends.shift();
+                try {
+                    socket.send(JSON.stringify({ kind: 'game', data: data }));
+                    lastSendAt = Date.now();
+                } catch (e) { break; }
+            }
+            // 入室・再接続直後に自分の位置と現在の状況を共有し合う。
+            // 再接続した側が位置を要求すれば、相手がforceSendPosで答えるので
+            // 切断中に相手が移動していても位置が追いつく。
             setTimeout(() => {
                 if (window.MultiplayerManager) {
                     window.MultiplayerManager.requestPositions();
@@ -93,6 +109,7 @@
         });
 
         socket.addEventListener('message', (event) => {
+            lastRecvAt = Date.now();
             let msg;
             try { msg = JSON.parse(event.data); } catch (e) { return; }
             if (!msg || typeof msg !== 'object') return;
@@ -176,6 +193,8 @@
         if (msg.kind === 'welcome') {
             if (msg.code) setJoinCode4(msg.code);
             (msg.roster || []).forEach(addRemotePlayer);
+            // 相手が再接続してきた場合に備え、自分の位置を送り直す
+            if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
         } else if (msg.kind === 'code') {
             setJoinCode4(msg.code);
         } else if (msg.kind === 'join') {
@@ -212,9 +231,21 @@
     }
 
     function sendToLink(data) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            // 切断・再接続中は捨てずに溜める。moveは最新だけ残せばよい。
+            if (stopped) return;
+            if (data && data.type === 'move') {
+                const idx = pendingSends.findIndex((d) => d && d.type === 'move');
+                if (idx >= 0) pendingSends.splice(idx, 1);
+            }
+            pendingSends.push(data);
+            if (pendingSends.length > 100) pendingSends.shift();
+            if (!ws && !reconnectTimer) connect();
+            return;
+        }
         try {
             ws.send(JSON.stringify({ kind: 'game', data: data }));
+            lastSendAt = Date.now();
         } catch (e) { /* 送れなくても本編は止めない */ }
     }
 
@@ -334,9 +365,27 @@
         });
     };
 
+    // 外部参加者は静止中も定期的に位置を送る。相手が切断・再接続しても
+    // 次の定期送信で位置が追いつく(移動時だけの送信だと取りこぼす)。
+    setInterval(() => {
+        if (stopped || !isExternal()) return;
+        if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
+    }, 5000);
+
     window.ExternalLink = {
         isExternalId: function (id) { return externalIds.has(String(id)); },
         getJoinCode: function () { return joinCode; },
-        getJoinCode4: function () { return joinCode4; }
+        getJoinCode4: function () { return joinCode4; },
+        getDiagnostics: function () {
+            return {
+                readyState: ws ? ws.readyState : -1,
+                reconnectCount: reconnectCount,
+                pendingSends: pendingSends.length,
+                lastSendAt: lastSendAt,
+                lastRecvAt: lastRecvAt,
+                wrapped: !!(window.MultiplayerManager && window.MultiplayerManager.__externalLinkWrapped),
+                isExternal: isExternal()
+            };
+        }
     };
 })();
