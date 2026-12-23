@@ -918,7 +918,11 @@ window.MapManager = {
     getCurrentMemberIds: function() {
         const ids = [this.getMyId()];
         if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers) {
-            Object.keys(window.MultiplayerManager.otherPlayers).forEach((id) => ids.push(String(id)));
+            Object.keys(window.MultiplayerManager.otherPlayers).forEach((id) => {
+                // 外部参加者はマップ変更の投票に参加しないので分母に入れない
+                if (typeof window.__isExternalPlayerId === 'function' && window.__isExternalPlayerId(id)) return;
+                ids.push(String(id));
+            });
         }
         return ids;
     },

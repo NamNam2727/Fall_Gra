@@ -22,7 +22,7 @@
 <p>偽Gravity SDK＋仮想ルーム中継で複数クライアントを同時に動かし、同期を自動照合します。
 実GRAVITYサーバーには接続しません。</p>
 <label>中継遅延(ms) <input id="delay" type="number" value="30" min="0" max="3000" style="width:70px"></label>
-<button id="run">基本検証を実行</button><button id="run-mg">ミニゲーム全種を検証</button>
+<button id="run">基本検証を実行</button><button id="run-mg">ミニゲーム全種を検証</button><button id="run-ext">外部参加を検証</button>
 <span id="summary">未実行</span>
 <div id="log"></div>
 <div id="clients"></div>
@@ -330,6 +330,103 @@ async function run() {
 }
 
 
+
+// ================= 外部参加検証 =================
+// A/Bは仮想GRAVITYクライアント(Cloudflareへも二重接続する)、
+// 外部参加者は招待コードでCloudflareだけに接続する実クライアント。
+async function runExternalSuite() {
+  passCount = 0; failCount = 0; clientErrors.length = 0;
+  logEl.innerHTML = ''; document.getElementById('clients').innerHTML = '';
+  rooms.clear(); framesByClient.clear(); clientRoom.clear();
+  document.getElementById('summary').textContent = '実行中...';
+  log('外部参加検証: GRAVITY側2人 + 招待コードの外部参加者1人', 'info');
+
+  const A = await makeClient('A', { name: 'Alice', user_id: 1001, portrait: '' });
+  const B = await makeClient('B', { name: 'Bob', user_id: 1002, portrait: '' });
+  await waitFor('Aロビー表示', () => D(A).getElementById('screen-room').classList.contains('active'));
+  D(A).getElementById('btn-create-public').click();
+  await waitFor('Aルーム作成', () => W(A).GameState && W(A).GameState.currentRoomId);
+  const roomId = W(A).GameState.currentRoomId;
+  await joinViaUi(B, roomId);
+  await waitFor('A/Bゲーム起動', () => ready(A) && ready(B), 60000);
+  await sleep(2000); // Cloudflareへの二重接続が張られるまで待つ
+
+  const invRes = await fetch('https://fall-gras-link.namnam2727.workers.dev/invite', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ roomId })
+  });
+  const inv = await invRes.json();
+  check('招待コードが発行される', !!(inv && inv.ok && inv.code));
+  log('招待コード: ' + inv.code, 'info');
+
+  const wrap = document.createElement('div');
+  wrap.className = 'client';
+  wrap.innerHTML = '<h2>Outside (外部参加者)</h2>';
+  const E = document.createElement('iframe');
+  E.title = 'Outside';
+  wrap.appendChild(E);
+  document.getElementById('clients').appendChild(wrap);
+  E.src = 'index.html?invite=' + encodeURIComponent(inv.code) + '&name=Outside&v=' + Date.now();
+
+  await waitFor('外部参加者のゲーム起動', () => ready(E) && W(E).GameState.isExternal, 60000);
+  check('外部参加者が招待コードで入室できる', !!(W(E).GameState && W(E).GameState.isExternal));
+
+  const extId = () => String(W(E).GameState.userInfo.user_id);
+  await waitFor('GRAVITY側が外部参加者を認識', () =>
+    W(A).MultiplayerManager.otherPlayers[extId()] && W(B).MultiplayerManager.otherPlayers[extId()], 30000);
+  check('入室同期: GRAVITY側が外部参加者を認識する', !!W(A).MultiplayerManager.otherPlayers[extId()]);
+  await waitFor('外部参加者がGRAVITY側を認識', () =>
+    W(E).MultiplayerManager.otherPlayers['1001'] && W(E).MultiplayerManager.otherPlayers['1002'], 30000);
+  check('入室同期: 外部参加者がGRAVITY側2人を認識する',
+    !!(W(E).MultiplayerManager.otherPlayers['1001'] && W(E).MultiplayerManager.otherPlayers['1002']));
+
+  // チャット: 外部 -> GRAVITY、GRAVITY -> 外部
+  W(E).sendChatMessage('hello-from-outside');
+  await waitFor('外部チャット受信', () =>
+    (D(A).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside'), 15000);
+  check('チャット: 外部からGRAVITY側へ届く',
+    (D(A).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside'));
+  W(A).sendChatMessage('hello-from-gravity');
+  await waitFor('GRAVITYチャット受信', () =>
+    (D(E).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-gravity'), 15000);
+  check('チャット: GRAVITY側から外部へ届く',
+    (D(E).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-gravity'));
+  // GRAVITY同士で二重に届いていないこと
+  const bChat = (D(B).getElementById('chatLogContent') || {}).textContent || '';
+  check('チャット: GRAVITY同士で二重表示にならない',
+    (bChat.split('hello-from-gravity').length - 1) === 1);
+
+  // 位置同期: 外部が移動 -> GRAVITY側のメッシュが追う
+  if (W(E).player) { W(E).player.position.x += 20; W(E).MultiplayerManager.forceSendPos(); }
+  await waitFor('外部の位置がGRAVITY側へ', () => {
+    const seen = W(A).MultiplayerManager.otherPlayers[extId()];
+    return seen && seen.mesh && Math.abs(seen.mesh.position.x - W(E).player.position.x) < 3;
+  }, 15000);
+  check('位置同期: 外部の移動がGRAVITY側に反映される', true);
+  // 位置同期: GRAVITY側が移動 -> 外部のメッシュが追う
+  if (W(A).player) { W(A).player.position.z += 20; W(A).MultiplayerManager.forceSendPos(); }
+  await waitFor('GRAVITY側の位置が外部へ', () => {
+    const seen = W(E).MultiplayerManager.otherPlayers['1001'];
+    return seen && seen.mesh && Math.abs(seen.mesh.position.z - W(A).player.position.z) < 3;
+  }, 15000);
+  check('位置同期: GRAVITY側の移動が外部に反映される', true);
+
+  // マップ変更: 外部参加者がいてもGRAVITY側の投票だけで確定し、外部も追従する
+  W(A).MapManager.listIndex = W(A).MapList.findIndex(m => m.id === 'parking');
+  W(A).MapManager.proposeMapChange();
+  await waitFor('Bにマップ申請が届く', () => W(B).MapManager.state === 'PROPOSING', 15000);
+  W(B).MapManager.sendVote(true);
+  await waitFor('全員が立体駐車場へ切替', () =>
+    [A, B, E].every(f => W(f).MapManager.currentMapId === 'parking'), 30000);
+  check('マップ変更: 外部参加者がいても確定し、外部も追従する',
+    W(E).MapManager.currentMapId === 'parking');
+
+  const summary = '結果: PASS ' + passCount + ' / FAIL ' + failCount;
+  log(summary, failCount === 0 ? 'pass' : 'fail');
+  document.getElementById('summary').textContent = summary;
+  document.title = 'DONE ' + summary;
+}
+
 // ================= ミニゲーム全種検証 =================
 async function runMinigameSuite() {
   passCount = 0; failCount = 0; clientErrors.length = 0;
@@ -467,9 +564,10 @@ async function runMinigameSuite() {
 
 document.getElementById('run').addEventListener('click', () => run().catch(e => log('ERROR: ' + e.message, 'fail')));
 document.getElementById('run-mg').addEventListener('click', () => runMinigameSuite().catch(e => log('ERROR: ' + e.message, 'fail')));
+document.getElementById('run-ext').addEventListener('click', () => runExternalSuite().catch(e => log('ERROR: ' + e.message, 'fail')));
 const params = new URLSearchParams(location.search);
 if (params.get('autorun') === '1') {
-  const fn = params.get('suite') === 'minigames' ? runMinigameSuite : run;
+  const fn = params.get('suite') === 'minigames' ? runMinigameSuite : (params.get('suite') === 'external' ? runExternalSuite : run);
   fn().catch(e => log('ERROR: ' + e.message, 'fail'));
 }
 </script>

@@ -440,7 +440,7 @@ Object.assign(window.MinigameManager, {
         
         let totalUsers = 1;
         if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers) {
-            totalUsers = Object.keys(window.MultiplayerManager.otherPlayers).length + 1;
+            totalUsers = Object.keys(window.MultiplayerManager.otherPlayers).filter((id) => !(typeof window.__isExternalPlayerId === 'function' && window.__isExternalPlayerId(id))).length + 1;
         }
 
         const mgBtn = document.getElementById('minigame-btn');
@@ -662,7 +662,7 @@ Object.assign(window.MinigameManager, {
 
         let totalUsers = 1;
         if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers) {
-            totalUsers = Object.keys(window.MultiplayerManager.otherPlayers).length + 1;
+            totalUsers = Object.keys(window.MultiplayerManager.otherPlayers).filter((id) => !(typeof window.__isExternalPlayerId === 'function' && window.__isExternalPlayerId(id))).length + 1;
         }
         
         const answeredCount = Object.keys(this.currentProposal.votes || {}).length;
@@ -694,7 +694,7 @@ Object.assign(window.MinigameManager, {
 
         let totalUsers = 1;
         if (window.MultiplayerManager && window.MultiplayerManager.otherPlayers) {
-            totalUsers = Object.keys(window.MultiplayerManager.otherPlayers).length + 1;
+            totalUsers = Object.keys(window.MultiplayerManager.otherPlayers).filter((id) => !(typeof window.__isExternalPlayerId === 'function' && window.__isExternalPlayerId(id))).length + 1;
         }
 
         if (joinCount >= 2 || (joinCount === 1 && isProposerJoined && totalUsers === 1)) {
