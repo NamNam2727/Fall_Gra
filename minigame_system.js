@@ -245,6 +245,7 @@ Object.assign(window.MinigameManager, {
     },
 
     sendMyVote: function(isJoin) {
+        if (window.SFX) window.SFX.play('vote');
         const myId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
         this.myVote = isJoin;
         if (this.currentProposal && this.currentProposal.votes) {
@@ -491,6 +492,7 @@ Object.assign(window.MinigameManager, {
             mgBtn.classList.add('detail-mode');
         }
 
+        if (window.SFX) window.SFX.play('propose');
         if (typeof this.showProposalPopup === 'function') this.showProposalPopup();
         if (typeof this.startProposingTimer === 'function') this.startProposingTimer();
     },
@@ -972,6 +974,8 @@ Object.assign(window.MinigameManager, {
             }
             
             const remainToStart = this.targetStartTime - Date.now();
+            const sfxCountText = remainToStart > 3000 ? "3" : (remainToStart > 2000 ? "2" : (remainToStart > 1000 ? "1" : null));
+            if (sfxCountText && centerMsg.innerText !== sfxCountText) if (window.SFX) window.SFX.play('count');
             
             if (remainToStart > 3000) {
                 centerMsg.innerText = "3";
@@ -981,6 +985,7 @@ Object.assign(window.MinigameManager, {
                 centerMsg.innerText = "1";
             } else if (remainToStart > 0) {
                 if (centerMsg.innerText !== "START!!") {
+                    if (window.SFX) window.SFX.play('start');
                     centerMsg.innerText = "START!!";
                     centerMsg.style.color = "#ffaa00";
                     centerMsg.style.fontSize = "120px";
@@ -1185,6 +1190,7 @@ Object.assign(window.MinigameManager, {
             window.MultiplayerManager.sendData({ type: 'mg_vote', userId: myId, vote: false });
         }
 
+        if (window.SFX) window.SFX.play('retire');
         // ★ リタイアログに自分の名前を含めて分かりやすく表示
         if (typeof window.addLog === 'function') {
             window.addLog(`<span style="color:#ffaa00; font-weight:bold;">💀 ${myName} がリタイアしました。観戦モードに移行します。</span>`, 'sys');
@@ -1810,7 +1816,16 @@ window.MinigameUI = {
             container.appendChild(item);
         });
 
+        const sfxWasHidden = (win.style.display !== 'flex');
         win.style.display = 'flex';
+        if (sfxWasHidden && window.SFX) {
+            const sfxMyId = String((window.GameState && window.GameState.userInfo) ? window.GameState.userInfo.user_id : 'local');
+            const sfxMine = (dataArray || []).find(d => String(d.id) === sfxMyId);
+            if (sfxMine && !sfxMine.isRetired && !sfxMine.isError && sfxMine.rank === 1) window.SFX.play('result1');
+            else if (sfxMine && !sfxMine.isRetired && !sfxMine.isError && sfxMine.rank === 2) window.SFX.play('result2');
+            else if (sfxMine && !sfxMine.isRetired && !sfxMine.isError && sfxMine.rank === 3) window.SFX.play('result3');
+            else window.SFX.play('resultOther');
+        }
     }
 };
 

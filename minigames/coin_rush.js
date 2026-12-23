@@ -188,6 +188,7 @@ window.MinigamePlugins['coin_rush'] = {
             const myId = this._myId();
             const ts = Date.now();
             this.coinClaims[id] = { userId: myId, timestamp: ts };
+            if (window.SFX) window.SFX.play('coin');
             this.myScore++;
             this.updateScoreUI();
 

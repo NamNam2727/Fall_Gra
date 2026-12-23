@@ -578,8 +578,10 @@ window.MinigamePlugins['crown_chase'] = {
         
         // 自分が奪われた場合のペナルティ処理（スタン）
         if (String(oldOwner) === myId && String(userId) !== myId) {
+            if (window.SFX) window.SFX.play('crownLost');
             this.handleStunPenalty();
         }
+        if (String(userId) === myId && String(oldOwner) !== myId) if (window.SFX) window.SFX.play('crownGet');
         
         if (this.dropCrownSprite) this.dropCrownSprite.visible = false;
         this.syncHeadCrowns();

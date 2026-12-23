@@ -376,6 +376,7 @@ window.MinigamePlugins['point_race'] = {
                 
                 // 半径3.0の円柱範囲内に入ったか
                 if (dx * dx + dz * dz <= 9.0 && dy >= -2.0 && dy <= 10.0) {
+                    if (window.SFX) window.SFX.play('checkpoint');
                     this.currentCheckpointIndex++;
                     this.myScore = this.currentCheckpointIndex;
                     

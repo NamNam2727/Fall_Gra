@@ -11,6 +11,7 @@
     const coreScripts = [
         'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js',
         'base.js',                 // globals + ui + chat_system
+        'sound.js',                // 効果音 (WebAudio合成)。失敗してもゲームは起動する
         'minigame_list.js',
         'minigame_system.js',      // minigame_sync + flow + core + ui + how_to_play
         'map_list.js',
@@ -25,7 +26,7 @@
 
     // 読込に失敗してもゲーム本体は起動できる任意スクリプト。
     // これ以外 (必須) が失敗したら起動を止めてエラー表示する (A13)
-    const optionalScripts = ['debug_map.js', 'debug_item.js'];
+    const optionalScripts = ['debug_map.js', 'debug_item.js', 'sound.js'];
 
     // ==========================================
     // ローディングUIの作成と表示
@@ -143,6 +144,7 @@
             requiredInits.forEach((entry) => { initFuncs[entry[0]] = entry[1]; });
 
             initFuncs.initUI();
+            if (typeof window.initSoundUI === 'function') window.initSoundUI();
             initFuncs.initChatSystem();
             initFuncs.initThreeJS();
             initFuncs.setupInputs();

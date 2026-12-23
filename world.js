@@ -1175,6 +1175,7 @@ window.MapManager = {
             }
         }
 
+        if (prevMapId !== mapId) if (window.SFX) window.SFX.play('mapChange');
         const overlay = document.getElementById('map-fade-overlay');
         if (overlay) overlay.style.opacity = '1';
 
@@ -1563,6 +1564,7 @@ function doJump() {
     
     if (!isJumping || canFly) { 
         isJumping = true; 
+        if (window.SFX) window.SFX.play('jump');
         
         // フライ中は少しジャンプ力を高めて連続で飛びやすくする
         if (canFly) {
@@ -1901,6 +1903,7 @@ window.ItemSystem = {
         }
 
         this.updateSlotUI();
+        if (window.SFX) window.SFX.play('itemGet');
 
         if (broadcast && window.MultiplayerManager && typeof window.MultiplayerManager.sendData === 'function') {
             window.MultiplayerManager.sendData({
@@ -1954,6 +1957,7 @@ window.ItemSystem = {
         }
         
         this.updateSlotUI();
+        if (window.SFX) window.SFX.play(item === 'fly' ? 'useFly' : (item === 'bomb' ? 'useBomb' : 'useNet'));
         window.ItemEffects.use(item, player.position, true);
     },
     
@@ -2193,6 +2197,14 @@ window.ItemEffects = {
 
     explodeBomb: function(bomb) {
         if (typeof scene === 'undefined' || !scene) return;
+        if (window.SFX) {
+            let sfxGain = 0.7;
+            if (typeof player !== 'undefined' && player && bomb.mesh) {
+                const sfxDist = player.position.distanceTo(bomb.mesh.position);
+                sfxGain = Math.max(0.15, Math.min(1, 1.2 - sfxDist / 60));
+            }
+            window.SFX.play('explosion', { gain: sfxGain });
+        }
         const bs = typeof blockSize !== 'undefined' ? blockSize : 10;
         const maxRadius = 4.5 * bs; 
         
@@ -2509,6 +2521,12 @@ window.ItemEffects = {
             }
             this.lastPlayerPos.copy(player.position);
         }
+
+        // ネットに捕まった瞬間・解けた瞬間の効果音
+        const nowOnNet = !!(window.ItemSystem && window.ItemSystem.isOnNet);
+        if (nowOnNet && !this._sfxWasOnNet) if (window.SFX) window.SFX.play('netCaught');
+        else if (!nowOnNet && this._sfxWasOnNet) if (window.SFX) window.SFX.play('netFree');
+        this._sfxWasOnNet = nowOnNet;
     }
 };
 
@@ -3119,6 +3137,7 @@ window.MultiplayerManager = {
                     window.MinigameManager.checkAllSpectators();
                 }
             } else if (msgData.type === 'chat') {
+                if (window.SFX) window.SFX.play('chat');
                 if (typeof window.addLog === 'function') {
                     window.addLog(`<span style="color:#ffaa00;">${msgData.senderName}:</span> ${msgData.text}`, 'chat');
                 }
@@ -3748,6 +3767,7 @@ window.updatePlayer = function(delta, ctx = window.mainContext) {
             }
             
             if (ctx.verticalVelocity < 0 && ctx.player.position.y <= currentGroundY) {
+                if (!ctx.isDemo && window.SFX) window.SFX.play('land', { gain: Math.min(1, Math.max(0.25, -ctx.verticalVelocity / 45)) });
                 ctx.player.position.y = currentGroundY; 
                 ctx.isJumping = false; 
                 ctx.verticalVelocity = 0;
@@ -3772,6 +3792,7 @@ window.updatePlayer = function(delta, ctx = window.mainContext) {
         }
         
         if (ctx.player.position.y < -30) {
+            if (!ctx.isDemo) if (window.SFX) window.SFX.play('fall');
             // 落下起因のリタイアであることをミニゲーム側が判定できるよう、
             // リスポーンと executeRetire の前にフラグを立てる (A12)。
             // ミニゲーム側はペナルティ判定後に window._fallPenaltyPending を false に戻すこと。

@@ -844,6 +844,7 @@ window.MinigamePlugins['paint_battle'] = {
         }
 
         if (paintedCount > 0) {
+            if (window.SFX) window.SFX.play('paint');
             this.flushPaintTexture();
             this.myScore += paintedCount;
             this.updateScoreUI();

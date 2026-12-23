@@ -290,6 +290,7 @@ window.MinigamePlugins['hot_zone'] = {
                 if (dx * dx + dz * dz <= currentRadius * currentRadius && dy >= -2.0 && dy <= 15.0) {
                     this.scoreTimer += delta;
                     if (this.scoreTimer >= 0.5) {
+                        if (window.SFX) window.SFX.play('score');
                         this.myScore += 1;
                         this.scoreTimer -= 0.5;
                         this.updateScoreUI();
