@@ -722,7 +722,7 @@ async function initGravitySetup() {
         if (!roomCheck.ok) {
             failExternalJoin(roomCheck.error === 'unavailable'
                 ? "部屋へ接続できませんでした。通信環境を確認して、もう一度試してください。"
-                : "その部屋は閉じているか、GRAVITY側のプレイヤーがいないため入室できません。招待アドレスや入室コードを確認してください。");
+                : "その部屋は閉じているか、GRAVITY側のプレイヤーがいないため入室できません。Android用招待アドレスや入室コードを確認してください。");
             return;
         }
         if (gameRunPrepared) return;

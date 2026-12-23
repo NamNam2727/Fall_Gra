@@ -2631,7 +2631,7 @@ window.MultiplayerManager = {
             </div>
             <div id="member-invite-info" style="padding: 8px 15px 0 15px; font-family: sans-serif;">
                 <div style="display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: bold; color: #ffcc00;">
-                    <span>招待アドレス</span>
+                    <span>Android用招待アドレス</span>
                     <button id="member-invite-copy" style="background: #4CAF50; color: white; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; font-weight: bold;">アドレスをコピー</button>
                 </div>
                 <div id="member-invite-status" style="font-size: 11px; color: #aaa; margin-top: 4px; word-break: break-all;">開くと名前とアイコンを決めて、この部屋へ自動で入室できます。</div>
@@ -2679,7 +2679,7 @@ window.MultiplayerManager = {
             const inviteUrl = (roomId && !window.GameState.isLocalMode && typeof window.buildInviteUrl === 'function')
                 ? window.buildInviteUrl(roomId) : null;
             if (!inviteUrl) {
-                if (statusEl) statusEl.innerText = 'この部屋では招待アドレスを作れません。';
+                if (statusEl) statusEl.innerText = 'この部屋ではAndroid用招待アドレスを作れません。';
                 return;
             }
             const showResult = (ok) => {
