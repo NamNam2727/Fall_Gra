@@ -241,6 +241,9 @@
         if (isExternal() || state().isLocalMode) return;
         // コードは数字ルームIDからその場で変換する(Cloudflare不要)
         if (window.RoomCode) joinCode = window.RoomCode.encode(state().currentRoomId);
+        // メンバーリスト上部(world.js)で入室コードの表示・コピーをするようになったため、
+        // 同じコードの招待エリアは重ねて作らない
+        if (document.getElementById('member-room-info')) return;
         const memberWindow = document.getElementById('member-window');
         if (!memberWindow || document.getElementById('external-invite-area')) return;
 

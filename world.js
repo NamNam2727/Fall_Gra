@@ -2605,7 +2605,7 @@ window.MultiplayerManager = {
         
         memberWindow.innerHTML = `
             <div id="member-room-info" style="padding: 10px 15px 0 15px; display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: bold; color: #00ffff; font-family: sans-serif;">
-                <span>ルームID: <span id="member-room-id-text">----</span></span>
+                <span>入室コード: <span id="member-room-id-text">----</span></span>
                 <button id="member-room-id-copy" style="background: #4CAF50; color: white; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; font-weight: bold;">コピー</button>
             </div>
             <div class="member-header"><span>ルームメンバー</span><button class="member-close-btn" id="member-close-btn">❌</button></div>
@@ -2617,9 +2617,10 @@ window.MultiplayerManager = {
         copyBtn.addEventListener('click', () => {
             const roomId = window.GameState ? window.GameState.currentRoomId : '';
             if (!roomId || window.GameState.isLocalMode) return;
+            const joinCode = window.RoomCode ? window.RoomCode.encode(roomId) : null;
 
             const textArea = document.createElement("textarea");
-            textArea.value = roomId;
+            textArea.value = joinCode || roomId;
             textArea.style.position = "fixed";
             textArea.style.left = "-9999px";
             document.body.appendChild(textArea);
@@ -2785,7 +2786,8 @@ window.MultiplayerManager = {
             const roomInfoArea = document.getElementById('member-room-info');
             const roomIdText = document.getElementById('member-room-id-text');
             if (window.GameState && window.GameState.currentRoomId && !window.GameState.isLocalMode) {
-                roomIdText.innerText = window.GameState.currentRoomId;
+                const joinCode = window.RoomCode ? window.RoomCode.encode(window.GameState.currentRoomId) : null;
+                roomIdText.innerText = joinCode || window.GameState.currentRoomId;
                 roomInfoArea.style.display = 'flex';
             } else {
                 roomInfoArea.style.display = 'none'; 

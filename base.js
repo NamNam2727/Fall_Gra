@@ -607,7 +607,11 @@ window.initChatSystem = function() {
     if (window.GameState && window.GameState.isHost && window.GameState.currentRoomId && !window.GameState.isLocalMode) {
         setTimeout(() => {
             const roomId = window.GameState.currentRoomId;
-            window.addLog(`<span style="color:#00ffff; font-size:13px; display:block; padding: 4px; border: 1px solid rgba(0,255,255,0.5); border-radius: 4px; background: rgba(0,255,255,0.1);">新規ルームを作成しました。<br>ルームIDは「${roomId}」です。<br>右側のメンバーリストからルームIDをコピーすることが可能です。</span>`, 'sys');
+            const joinCode = window.RoomCode ? window.RoomCode.encode(roomId) : null;
+            const codeText = joinCode
+                ? `入室コードは「${joinCode}」です。<br>右側のメンバーリストから入室コードをコピーすることが可能です。`
+                : `ルームIDは「${roomId}」です。<br>右側のメンバーリストからルームIDをコピーすることが可能です。`;
+            window.addLog(`<span style="color:#00ffff; font-size:13px; display:block; padding: 4px; border: 1px solid rgba(0,255,255,0.5); border-radius: 4px; background: rgba(0,255,255,0.1);">新規ルームを作成しました。<br>${codeText}</span>`, 'sys');
         }, 2000); 
     }
 };
