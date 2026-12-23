@@ -53,7 +53,109 @@
     let stopped = false;
     // 接続が切れている間に送ろうとした分を捨てず、再接続後に流す。
     // (切断中に送ったチャットや移動がそのまま消えるのを防ぐ)
-    const pendingSends = [];
+    // ただし種類ごとに有効期限を持つ。投票・キャンセル・爆弾などは
+    // 申請IDを持たず「今の申請/今の状態」に作用するため、古いまま流すと
+    // 別の申請を取り消したり、終わった爆発を再現したりする。
+    // 再接続時はpos_reqで現在状態を取り直すので、状態同期系の古い分は
+    // 流さず捨てる方が安全。
+    const pendingSends = []; // {data, queuedAt}
+    const PENDING_TTL_MS = {
+        move: 2000,
+        chat: 120000,
+        // pos_req/item_spawn/item_netは再接続時のpos_req往復で現在分が
+        // 届くため、溜まった古い分は流さない(拾われたアイテムや
+        // 消えたネットの復活防止)。
+        pos_req: 0,
+        item_spawn: 0,
+        item_net: 0,
+        item_bomb: 5000,          // 爆弾の導火は3秒。過ぎたら再現しない
+        item_net_trigger: 30000,  // netId指定なので遅れても対象は一意
+        item_pickup: 120000,      // アイテムID指定の削除。遅れても正しい
+        item_pickup_req: 10000,
+        item_pickup_deny: 10000,
+        mg_propose: 50000,        // 受付は申請時刻+60秒
+        map_propose: 50000,
+        mg_vote: 65000,           // _pts照合付きなので受付中なら有効
+        map_vote: 65000,
+        mg_cancel: 65000,
+        map_cancel: 65000,
+        mg_vote_request: 65000,
+        mg_ready: 8000,           // 開始時刻=最早ready+14秒。古いと開始が過去になる
+        mg_sync_state: 30000,
+        mg_spectator: 120000,     // 状態値。最新だけ残す
+        mg_update_score: 20000,   // ユーザーごとに最新だけ残す
+        mg_reply_score: 20000,
+        mg_request_score: 15000,
+        mg_plugin_sync: 10000,    // 終了通知等が次のゲームに当たらないように
+        map_sync_current: 15000   // 最新だけ残す。古い確定でマップを戻さない
+    };
+    function pendingExpired(entry, now) {
+        const data = entry.data;
+        if (!data || typeof data.type !== 'string') return true;
+        const ttl = (data.type in PENDING_TTL_MS) ? PENDING_TTL_MS[data.type] : 15000;
+        if (ttl === 0 || now - entry.queuedAt > ttl) return true;
+        if (data.type === 'move' && data.timestamp && now - data.timestamp > 2000) return true;
+        if ((data.type === 'mg_propose' || data.type === 'map_propose') &&
+            data.proposal && typeof data.proposal.timestamp === 'number' &&
+            now - data.proposal.timestamp > 50000) return true;
+        if (data.type === 'mg_sync_state') {
+            if (data.targetEndTime && now > data.targetEndTime) return true;
+            if (data.state === 'PROPOSING' && data.proposal &&
+                typeof data.proposal.timestamp === 'number' &&
+                now - data.proposal.timestamp > 60000) return true;
+        }
+        return false;
+    }
+    // 同じ対象の古い分を残しても意味がない種類は最新だけに絞る
+    function pendingKey(data) {
+        if (!data) return null;
+        if (data.type === 'move' || data.type === 'mg_spectator' ||
+            data.type === 'map_sync_current' || data.type === 'mg_sync_state') return data.type;
+        if (data.type === 'mg_update_score' || data.type === 'mg_reply_score') {
+            return data.type + ':' + String(data.userId);
+        }
+        return null;
+    }
+    // 申請の取り違え防止: 投票・キャンセルに申請時刻(_pts)を付け、
+    // 受信側で今の申請と一致する時だけ通す。旧クライアントは無視する。
+    let lastMgProposalTs = null;
+    let lastMapProposalTs = null;
+    function stampProposalTs(data) {
+        if (!data || typeof data.type !== 'string') return;
+        const mg = window.MinigameManager;
+        const map = window.MapManager;
+        if (data.type === 'mg_propose' && data.proposal) {
+            lastMgProposalTs = data.proposal.timestamp;
+        } else if (data.type === 'mg_vote' || data.type === 'mg_cancel') {
+            const ts = (mg && mg.currentProposal) ? mg.currentProposal.timestamp : lastMgProposalTs;
+            if (ts != null) { data._pts = ts; lastMgProposalTs = ts; }
+        } else if (data.type === 'map_propose' && data.proposal) {
+            lastMapProposalTs = data.proposal.timestamp;
+        } else if (data.type === 'map_vote' || data.type === 'map_cancel') {
+            // map_cancelは送信時点で申請が畳まれているため直近の申請時刻を使う
+            const ts = (map && map.currentProposal) ? map.currentProposal.timestamp : lastMapProposalTs;
+            if (ts != null) { data._pts = ts; lastMapProposalTs = ts; }
+        }
+    }
+    function proposalTsMatches(data) {
+        if (!data || data._pts == null) return true; // 旧クライアント分は従来通り
+        if (data.type === 'mg_vote' || data.type === 'mg_cancel') {
+            const cur = window.MinigameManager && window.MinigameManager.currentProposal;
+            return !!cur && cur.timestamp === data._pts;
+        }
+        if (data.type === 'map_vote' || data.type === 'map_cancel') {
+            const cur = window.MapManager && window.MapManager.currentProposal;
+            return !!cur && cur.timestamp === data._pts;
+        }
+        return true;
+    }
+    let lastPosReqAt = 0;
+    function requestPositionsThrottled() {
+        const now = Date.now();
+        if (now - lastPosReqAt < 3000) return;
+        lastPosReqAt = now;
+        if (window.MultiplayerManager) window.MultiplayerManager.requestPositions();
+    }
     let lastSendAt = 0;
     let lastRecvAt = 0;
     let joinCode = null; // 数字ルームIDから変換した英字コード(フォールバック)
@@ -108,23 +210,24 @@
                     try { socket.send(JSON.stringify({ kind: 'ping' })); } catch (e) {}
                 }
             }, 10000);
-            // 切断中に溜まった送信を流す。ただし古いmoveは流さない
-            // (直後のforceSendPosで現在の絶対座標が届くため、古い位置を
-            //  一瞬でも表示させない)。
+            // 切断中に溜まった送信を流す。期限切れは流さない
+            // (古い投票・キャンセル・爆弾等が今の状態に当たるのを防ぐ。
+            //  現在状態は直後のpos_req往復で取り直す)。
             while (pendingSends.length > 0 && socket.readyState === WebSocket.OPEN) {
-                const data = pendingSends.shift();
-                if (data && data.type === 'move' && data.timestamp &&
-                    Date.now() - data.timestamp > 2000) continue;
+                const entry = pendingSends[0];
+                if (pendingExpired(entry, Date.now())) { pendingSends.shift(); continue; }
                 try {
-                    socket.send(JSON.stringify({ kind: 'game', data: data }));
+                    socket.send(JSON.stringify({ kind: 'game', data: entry.data }));
+                    pendingSends.shift();
                     lastSendAt = Date.now();
-                } catch (e) { break; }
+                } catch (e) { break; } // 送れなかった分は次回再接続まで残す
             }
             // 入室・再接続直後に自分の位置と現在の状況を共有し合う。
             // 再接続した側が位置を要求すれば、相手がforceSendPosで答えるので
             // 切断中に相手が移動していても位置が追いつく。
             setTimeout(() => {
                 if (window.MultiplayerManager) {
+                    lastPosReqAt = Date.now();
                     window.MultiplayerManager.requestPositions();
                     window.MultiplayerManager.forceSendPos();
                 }
@@ -209,6 +312,34 @@
         if (window.MapManager && typeof window.MapManager.handlePlayerExit === 'function') {
             window.MapManager.handlePlayerExit(user.uid);
         }
+        // SDK退室時と同じくミニゲーム側にも伝える(外部参加者の退室で
+        // リタイア扱い・観戦判定が進まないのを防ぐ)
+        if (window.MinigameManager && typeof window.MinigameManager.handlePlayerExit === 'function') {
+            window.MinigameManager.handlePlayerExit(user.uid);
+        }
+    }
+
+    // 再接続時のwelcome名簿で在室者を照合する。切断中に相手が退出して
+    // leaveを取りこぼすと、幽霊アバターが残り投票の分母にも入り続けるため、
+    // 名簿にいない既知プレイヤーをここで片付ける。
+    // GRAVITY側はSDK経由のGRAVITY同士を名簿で消さない(相手のCloudflare
+    // 接続だけ落ちている場合がある)ので、外部参加者だけを照合する。
+    function reconcileRoster(roster) {
+        const ids = new Set((roster || []).map((u) => String(u.uid)));
+        if (isExternal()) {
+            const mm = window.MultiplayerManager;
+            if (mm && mm.otherPlayers) {
+                Object.keys(mm.otherPlayers).forEach((id) => {
+                    if (!ids.has(id)) {
+                        removeRemotePlayer({ uid: id, role: externalIds.has(id) ? 'external' : 'gravity' });
+                    }
+                });
+            }
+        } else {
+            Array.from(externalIds).forEach((id) => {
+                if (!ids.has(id)) removeRemotePlayer({ uid: id, role: 'external' });
+            });
+        }
     }
 
     function setJoinCode4(code) {
@@ -228,19 +359,27 @@
     function handleLinkMessage(msg) {
         if (msg.kind === 'welcome') {
             if (msg.code) setJoinCode4(msg.code);
+            reconcileRoster(msg.roster || []);
             (msg.roster || []).forEach(addRemotePlayer);
             // 相手が再接続してきた場合に備え、自分の位置を送り直す
             if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
         } else if (msg.kind === 'code') {
             setJoinCode4(msg.code);
         } else if (msg.kind === 'join') {
+            // 再接続でもjoinは届く。既知プレイヤーなら入室ログを繰り返さない
+            const mm = window.MultiplayerManager;
+            const alreadyKnown = !!(msg.user && mm && mm.otherPlayers &&
+                mm.otherPlayers[String(msg.user.uid)]);
             addRemotePlayer(msg.user);
-            if (msg.user && msg.user.role === 'external') {
+            if (!alreadyKnown && msg.user && msg.user.role === 'external') {
                 log(`<span style="color:#aaffaa;">[入室] ${msg.user.name || '誰か'} が外部から参加しました。</span>`);
-            } else if (isExternal() && msg.user) {
+            } else if (!alreadyKnown && isExternal() && msg.user) {
                 log(`<span style="color:#aaffaa;">[入室] ${msg.user.name || '誰か'} が参加しました。</span>`);
             }
             if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
+            // 相手の再接続で取りこぼした状態(アイテム・マップ・ミニゲーム)を
+            // pos_req往復で取り直す。連続入室時の嵐は間引きで抑える。
+            requestPositionsThrottled();
         } else if (msg.kind === 'leave') {
             removeRemotePlayer(msg.user);
             if (msg.user && (msg.user.role === 'external' || isExternal())) {
@@ -251,6 +390,14 @@
             log('<span style="color:#ffaaaa;">GRAVITY側のプレイヤーが全員退出したため、部屋が閉じました。</span>');
         } else if (msg.kind === 'game') {
             if (!msg.data || typeof msg.data.type !== 'string') return;
+            // 別の申請に対する投票・キャンセルは通さない
+            if (!proposalTsMatches(msg.data)) return;
+            if (msg.data.type === 'mg_propose' && msg.data.proposal) {
+                lastMgProposalTs = msg.data.proposal.timestamp;
+            }
+            if (msg.data.type === 'map_propose' && msg.data.proposal) {
+                lastMapProposalTs = msg.data.proposal.timestamp;
+            }
             if (typeof window.onMultiplayerMessage === 'function') {
                 window.onMultiplayerMessage({
                     type: 'aitools_game_sendmsg',
@@ -266,14 +413,26 @@
 
     function sendToLink(data) {
         if (!ws || ws.readyState !== WebSocket.OPEN) {
-            // 切断・再接続中は捨てずに溜める。moveは最新だけ残せばよい。
+            // 切断・再接続中は捨てずに溜める。状態値系は最新だけ残す。
             if (stopped) return;
-            if (data && data.type === 'move') {
-                const idx = pendingSends.findIndex((d) => d && d.type === 'move');
-                if (idx >= 0) pendingSends.splice(idx, 1);
+            const now = Date.now();
+            for (let i = pendingSends.length - 1; i >= 0; i--) {
+                if (pendingExpired(pendingSends[i], now)) pendingSends.splice(i, 1);
             }
-            pendingSends.push(data);
-            if (pendingSends.length > 100) pendingSends.shift();
+            const key = pendingKey(data);
+            if (key) {
+                for (let i = pendingSends.length - 1; i >= 0; i--) {
+                    if (pendingKey(pendingSends[i].data) === key) pendingSends.splice(i, 1);
+                }
+            }
+            pendingSends.push({ data: data, queuedAt: now });
+            if (pendingSends.length > 100) {
+                // 上限超過時は、まず捨てても再同期で戻る種類から落とす
+                const droppable = ['move', 'mg_plugin_sync', 'mg_update_score', 'mg_reply_score'];
+                let idx = pendingSends.findIndex((e) => droppable.indexOf(e.data.type) >= 0);
+                if (idx < 0) idx = 0;
+                pendingSends.splice(idx, 1);
+            }
             if (!ws && !reconnectTimer) connect();
             return;
         }
@@ -292,6 +451,7 @@
         mm.__externalLinkWrapped = true;
         const originalSendData = mm.sendData.bind(mm);
         mm.sendData = function (data) {
+            stampProposalTs(data);
             if (isExternal()) {
                 if (data && EXTERNAL_SEND_TYPES.has(data.type)) {
                     sendToLink(data);
