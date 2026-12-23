@@ -427,7 +427,7 @@ async function runExternalSuite() {
     return seen && seen.targetPos && Math.abs(seen.targetPos.x - extTargetX) < 3;
   }, 15000);
   check('位置同期: 外部の移動がGRAVITY側に反映される',
-    Math.abs(W(A).MultiplayerManager.otherPlayers[extId()].targetPos.x - extTargetX) < 3);
+    !!W(A).MultiplayerManager.otherPlayers[extId()]?.targetPos && Math.abs(W(A).MultiplayerManager.otherPlayers[extId()].targetPos.x - extTargetX) < 3);
   // 位置同期: GRAVITY側が移動 -> 外部のメッシュが追う
   const aPlayer = getPlayer(A);
   if (aPlayer) { aPlayer.position.z += 20; W(A).MultiplayerManager.forceSendPos(); }
@@ -437,7 +437,7 @@ async function runExternalSuite() {
     return seen && seen.targetPos && Math.abs(seen.targetPos.z - aTargetZ) < 3;
   }, 15000);
   check('位置同期: GRAVITY側の移動が外部に反映される',
-    Math.abs(W(E).MultiplayerManager.otherPlayers['1001'].targetPos.z - aTargetZ) < 3);
+    !!W(E).MultiplayerManager.otherPlayers['1001']?.targetPos && Math.abs(W(E).MultiplayerManager.otherPlayers['1001'].targetPos.z - aTargetZ) < 3);
 
   // マップ変更: 外部参加者がいてもGRAVITY側の投票だけで確定し、外部も追従する
   W(A).MapManager.listIndex = W(A).MapList.findIndex(m => m.id === 'parking');
@@ -492,7 +492,7 @@ async function runNoLinkSuite() {
     return seen && seen.targetPos && Math.abs(seen.targetPos.x - targetX) < 3;
   }, 15000);
   check('障害時: 位置同期が届く',
-    Math.abs(W(B).MultiplayerManager.otherPlayers['1001'].targetPos.x - targetX) < 3);
+    !!W(B).MultiplayerManager.otherPlayers['1001']?.targetPos && Math.abs(W(B).MultiplayerManager.otherPlayers['1001'].targetPos.x - targetX) < 3);
   const nolinkCode = W(A).ExternalLink && W(A).ExternalLink.getJoinCode();
   check('障害時: 入室コードはゲーム側だけで変換できる',
     !!nolinkCode && W(A).RoomCode.decode(nolinkCode) === roomId);

@@ -321,7 +321,7 @@
 
     window.initExternalLink = function () {
         const s = state();
-        if (s.isLocalMode) return; // 1人用では接続しない
+        if (s.isLocalMode && !s.isExternal) return; // 1人用では接続しない(外部参加者は接続する)
         if (!s.isExternal && !s.currentRoomId) return;
         wrapSendData();
         setupInviteUI();

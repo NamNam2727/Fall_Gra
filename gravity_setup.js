@@ -137,6 +137,8 @@ async function initGravitySetup() {
 
     let roomOperationInProgress = false; // 作成/入室の二重実行防止
     let gameRunPrepared = false;         // prepareGameRun の二重実行防止 (A6)
+    let externalJoinInProgress = false;  // URL自動入室の照会中はSDK初期化と競合させない
+    let sdkInitStarted = false;          // SDK初期化の二重実行防止
     let fallbackDone = false;
     let roomListGeneration = 0;          // ルーム一覧の古い応答で上書きしない
 
@@ -149,7 +151,11 @@ async function initGravitySetup() {
     // 1. SDKの初期化と確実なタイムアウト処理
     // =========================================
     async function initSDK() {
-        if (gameRunPrepared) return; // 入室コードで外部参加済みならSDK初期化はしない
+        // 入室コードで外部参加済み/照会中ならSDK初期化はしない。
+        // 4桁コード照会は非同期なので、照会中にSDKのタイムアウトが
+        // ローカルモードへ落として外部接続を止めないようにする。
+        if (gameRunPrepared || externalJoinInProgress || State.isExternal || sdkInitStarted) return;
+        sdkInitStarted = true;
         if (!window.AgentSDK) {
             console.warn("Gravity SDK not found.");
             fallbackToLocalMode("SDKが見つかりません。");
@@ -160,7 +166,8 @@ async function initGravitySetup() {
         
         try {
             const result = await Promise.race([ window.AgentSDK.user.getMyUserInfo(), timeoutPromise ]);
-            
+            if (gameRunPrepared || externalJoinInProgress || State.isExternal) return;
+
             if (result === 'TIMEOUT') {
                 console.warn("SDK Request Timeout.");
                 fallbackToLocalMode("通信タイムアウトしました。");
@@ -197,7 +204,7 @@ async function initGravitySetup() {
     // 2. ローカルフォールバック
     // =========================================
     function fallbackToLocalMode(reasonMsg) {
-        if (fallbackDone) return;
+        if (fallbackDone || gameRunPrepared || externalJoinInProgress || State.isExternal) return;
         fallbackDone = true;
         State.isLocalMode = true;
         const dummyUserId = Math.floor(Math.random() * 10000);
@@ -479,18 +486,27 @@ async function initGravitySetup() {
     // ブラウザ側はコードで入室のみ(4桁照会 / 英字コード展開 / ルームID直接)。
     // =========================================
     async function joinAsExternal(code, name) {
-        if (gameRunPrepared) return;
+        if (gameRunPrepared || externalJoinInProgress) return;
         const cleanCode = String(code || '').trim().toUpperCase();
         if (!cleanCode) {
             alert("入室コードを入力してください。");
             return;
         }
+        // 照会のawait前に立てる。URL自動入室では直後にinitSDK()が呼ばれるため、
+        // ここで止めないとSDKタイムアウトのローカルフォールバックと競合する。
+        externalJoinInProgress = true;
+        const failExternalJoin = (message) => {
+            externalJoinInProgress = false;
+            alert(message);
+            // URL自動入室に失敗したら、通常のロビー初期化へ戻す
+            if (!sdkInitStarted) initSDK();
+        };
         const cleanName = String(name || '').trim().slice(0, 20) || 'ゲスト';
         let roomId = null;
         if (/^[0-9]{4}$/.test(cleanCode)) {
             const resolved = await window.resolveShortCode(cleanCode);
             if (!resolved.roomId) {
-                alert(window.shortCodeErrorMessage(resolved.error));
+                failExternalJoin(window.shortCodeErrorMessage(resolved.error));
                 return;
             }
             roomId = resolved.roomId;
@@ -499,7 +515,7 @@ async function initGravitySetup() {
         } else {
             roomId = window.RoomCode.decode(cleanCode);
             if (!roomId) {
-                alert("入室コードの形式が正しくありません。");
+                failExternalJoin("入室コードの形式が正しくありません。");
                 return;
             }
         }
