@@ -38,6 +38,51 @@ window.addEventListener('pagehide', function (e) {
 });
 
 
+
+// =========================================
+// 入室コード(数字ルームIDの短縮表現)
+// GRAVITYのルームIDは数字だけなので、32進数に変換して短くする。
+// 変換・展開はゲーム側だけで完結し、Cloudflareが動かなくても使える。
+// 形式: 先頭1文字 = 元の桁数(A=1桁, B=2桁, ...)、残り = 32進数表現。
+// 先頭が必ず英字になるので、数字だけのルームID直接入力と区別でき、
+// 先頭ゼロのあるIDも桁数から復元できる。
+// 文字種は紛らわしい 0/O, 1/I を除いた32文字。大文字小文字は区別しない。
+// =========================================
+window.RoomCode = (function () {
+    const ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32文字
+    const BASE = 32n;
+    function encode(roomId) {
+        const id = String(roomId == null ? '' : roomId).trim();
+        if (!/^[0-9]+$/.test(id) || id.length > 26) return null;
+        let value = BigInt(id);
+        let body = '';
+        if (value === 0n) body = ALPHABET[0];
+        while (value > 0n) {
+            body = ALPHABET[Number(value % BASE)] + body;
+            value = value / BASE;
+        }
+        return String.fromCharCode(64 + id.length) + body;
+    }
+    function decode(code) {
+        const text = String(code == null ? '' : code).trim().toUpperCase();
+        if (!/^[A-Z][2-9A-HJ-NP-Z]+$/.test(text)) return null;
+        const digits = text.charCodeAt(0) - 64;
+        if (digits < 1 || digits > 26) return null;
+        let value = 0n;
+        for (const ch of text.slice(1)) {
+            const idx = ALPHABET.indexOf(ch);
+            if (idx < 0) return null;
+            value = value * BASE + BigInt(idx);
+        }
+        const id = value.toString().padStart(digits, '0');
+        if (id.length !== digits) return null; // 桁数が合わないコードは無効
+        // 再変換して一致するか確認(余分な先頭文字などの不正コードを弾く)
+        if (encode(id) !== text) return null;
+        return id;
+    }
+    return { encode, decode };
+})();
+
 async function initGravitySetup() {
 
     // ★変更: isHost（ルーム作成者かどうか）のフラグを追加
@@ -181,32 +226,20 @@ async function initGravitySetup() {
             this.disabled = true;
 
             try {
-                // 6文字の入室コードなら、Cloudflare側でルームIDに解決してから入室する。
-                // それ以外は従来通りルームIDとして直接入室する(併用)。
+                // 英字を含む入力は入室コードとして数字ルームIDへ展開する。
+                // 展開はゲーム側だけで完結するので、Cloudflareが動かなくても入室できる。
+                // 数字だけの入力は従来通りルームIDとして直接入室する(併用)。
                 let inputId = inputValue;
-                if (/^[A-Za-z0-9]{6}$/.test(inputValue)) {
-                    const code = inputValue.toUpperCase();
-                    let resolved = null;
-                    try {
-                        // Cloudflareが応答しなくても詰まらないよう5秒で諦める。
-                        // 入室コードは近道で、本体はSDKの入室。失敗したら従来の方法へ案内する。
-                        const linkBase = window.__fallGraLinkBase || 'https://fall-gras-link.namnam2727.workers.dev';
-                        const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-                        const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
-                        const r = await fetch(linkBase + '/resolve?code=' + encodeURIComponent(code),
-                            controller ? { signal: controller.signal } : undefined);
-                        if (timer) clearTimeout(timer);
-                        const data = await r.json();
-                        if (data && data.ok) resolved = data.roomId;
-                    } catch (e) { /* 解決できなければ下で案内する */ }
-                    if (!resolved) {
-                        alert("入室コードで部屋が見つかりませんでした。コードが間違っているか、部屋が閉じているか、コードの仕組みが一時的に使えません。ルームIDを直接入力するか、公開ルーム一覧から参加してください。");
+                if (/[A-Za-z]/.test(inputValue)) {
+                    const decoded = window.RoomCode.decode(inputValue);
+                    if (!decoded) {
+                        alert("入室コードの形式が正しくありません。コードを確認するか、ルームIDを直接入力するか、公開ルーム一覧から参加してください。");
                         roomOperationInProgress = false;
                         this.innerText = originalText;
                         this.disabled = false;
                         return;
                     }
-                    inputId = resolved;
+                    inputId = decoded;
                 }
                 const res = await withTimeout(window.AgentSDK.room.join({ room_id: inputId }), 15000, 'join');
                 if (res && res.errno === 0) {
@@ -401,7 +434,7 @@ async function initGravitySetup() {
 
     // =========================================
     // 5. 入室コードで外部から参加(GRAVITYアプリ外)
-    // 部屋の作成・コード発行はGRAVITY内プレイヤーが部屋に入った時だけ。
+    // 部屋の作成はGRAVITY内プレイヤーが部屋に入った時だけ。コードは数字IDの短縮表現。
     // ブラウザ側はコードで入室のみ。
     // =========================================
     function joinAsExternal(code, name) {
@@ -412,6 +445,12 @@ async function initGravitySetup() {
             return;
         }
         const cleanName = String(name || '').trim().slice(0, 20) || 'ゲスト';
+        // 短縮コードを数字ルームIDへ展開し、そのIDの部屋へ入る
+        const roomId = window.RoomCode.decode(cleanCode);
+        if (!roomId) {
+            alert("入室コードの形式が正しくありません。");
+            return;
+        }
         State.isExternal = true;
         State.isLocalMode = false;
         State.joinCode = cleanCode;
@@ -420,7 +459,7 @@ async function initGravitySetup() {
             user_id: 'ext_' + Math.random().toString(36).slice(2, 10),
             portrait: ''
         };
-        prepareGameRun('external', [State.userInfo]);
+        prepareGameRun(roomId, [State.userInfo]);
     }
 
     const btnJoinExternal = document.getElementById('btn-join-external');

@@ -1,8 +1,9 @@
 // =====================================
 // external_link.js
 // GRAVITYアプリ外の人が短い入室コードで部屋に参加するための橋渡し(二重接続方式)。
-//  部屋の登録と入室コードの発行は、GRAVITY内プレイヤーが部屋に入った時だけ行われる。
-//  入室コードはGRAVITY側・ブラウザ側共通で、どちらもそのコードで入室できる。
+//  部屋の作成はGRAVITY内プレイヤーが部屋に入った時だけ行われる。
+//  入室コードは数字ルームIDの短縮表現(32進数)で、変換・展開はゲーム側で完結する。
+//  GRAVITY側・ブラウザ側どちらもそのコードで入室できる。
 //
 //  - GRAVITY内プレイヤー: 今まで通りSDKで通信し、並行してCloudflareへも接続する。
 //    自分の送信はSDKへ送ったうえで、Cloudflareへも投げる(返事は待たない)。
@@ -34,7 +35,7 @@
     let reconnectTimer = null;
     let reconnectCount = 0;
     let stopped = false;
-    let joinCode = null; // GRAVITY側: 部屋に入った時に発行される短い入室コード
+    let joinCode = null; // 数字ルームIDから変換した短い入室コード
 
     function state() { return window.GameState || {}; }
     function isExternal() { return !!state().isExternal; }
@@ -51,7 +52,7 @@
         if (info.portrait) params.set('portrait', info.portrait);
         if (isExternal()) {
             params.set('role', 'external');
-            params.set('code', state().joinCode || '');
+            params.set('room', state().currentRoomId || '');
         } else {
             params.set('role', 'gravity');
             params.set('room', state().currentRoomId || '');
@@ -113,7 +114,7 @@
         const maxTries = isExternal() ? 10 : 60;
         if (reconnectCount > maxTries) {
             if (isExternal()) {
-                log('<span style="color:#ffaaaa;">部屋との接続が切れました。入室コードが無効か、部屋が閉じた可能性があります。</span>');
+                log('<span style="color:#ffaaaa;">部屋との接続が切れました。入室コードが間違っているか、部屋が閉じた可能性があります。</span>');
             }
             return;
         }
@@ -156,10 +157,6 @@
 
     function handleLinkMessage(msg) {
         if (msg.kind === 'welcome') {
-            if (msg.joinCode) {
-                joinCode = msg.joinCode;
-                updateJoinCodeUI();
-            }
             (msg.roster || []).forEach(addRemotePlayer);
         } else if (msg.kind === 'join') {
             addRemotePlayer(msg.user);
@@ -233,11 +230,17 @@
         if (copyBtn && joinCode) copyBtn.style.display = '';
         if (noteEl && joinCode) {
             noteEl.innerText = 'このコードを伝えると、GRAVITY内でもアプリ外のブラウザでも入室できます。';
+        } else if (codeEl && !joinCode) {
+            codeEl.innerText = String(state().currentRoomId || '');
+            codeEl.style.fontSize = '14px';
+            if (noteEl) noteEl.innerText = 'ルームIDを伝えて入室してもらってください。';
         }
     }
 
     function setupInviteUI() {
         if (isExternal() || state().isLocalMode) return;
+        // コードは数字ルームIDからその場で変換する(Cloudflare不要)
+        if (window.RoomCode) joinCode = window.RoomCode.encode(state().currentRoomId);
         const memberWindow = document.getElementById('member-window');
         if (!memberWindow || document.getElementById('external-invite-area')) return;
 
@@ -247,10 +250,10 @@
         area.innerHTML = `
             <div style="color:#fff; font-size:13px; margin-bottom:6px;">入室コード（アプリ外の人も参加できます）</div>
             <div style="display:flex; gap:8px; align-items:center;">
-                <span id="external-join-code" style="color:#ffcc00; font-size:22px; font-weight:bold; letter-spacing:3px;">発行中...</span>
+                <span id="external-join-code" style="color:#ffcc00; font-size:22px; font-weight:bold; letter-spacing:3px;"></span>
                 <button id="external-join-copy" style="display:none; background:#4CAF50; color:white; border:none; padding:4px 10px; border-radius:4px; cursor:pointer; font-size:12px; font-weight:bold;">コピー</button>
             </div>
-            <div id="external-join-note" style="color:#aaa; font-size:11px; margin-top:6px;">部屋に入ると自動で発行されます。</div>
+            <div id="external-join-note" style="color:#aaa; font-size:11px; margin-top:6px;"></div>
         `;
         const header = memberWindow.querySelector('.member-header');
         if (header) {
@@ -277,21 +280,6 @@
             document.body.removeChild(textArea);
         });
         updateJoinCodeUI();
-        // コード発行は並行・非同期で、失敗してもGRAVITY側のプレイは止まらない。
-        // 一定時間発行されなければ、従来のルームIDでの入室案内に切り替える。
-        setTimeout(() => {
-            if (joinCode) return;
-            const codeEl = document.getElementById('external-join-code');
-            const noteEl = document.getElementById('external-join-note');
-            if (codeEl) {
-                codeEl.innerText = '発行できませんでした';
-                codeEl.style.fontSize = '14px';
-            }
-            if (noteEl) {
-                noteEl.innerText = '入室コードの仕組みが一時的に使えません。GRAVITY内ではルームID「' +
-                    (state().currentRoomId || '') + '」を伝えて入室してもらってください。';
-            }
-        }, 12000);
     }
 
     // 外部参加者はミニゲーム申請・マップ変更申請をしないので、そのボタンを隠す。

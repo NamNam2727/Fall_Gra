@@ -53,7 +53,7 @@ window.addEventListener('message', (ev) => {
   if (d.kind === 'rpc') {
     const a = d.args || {};
     if (d.method === 'create') {
-      const roomId = 'virtual_room_' + (++roomSeq);
+      const roomId = String(1234567890123000 + (++roomSeq)); // GRAVITY同様、数字だけの長いID
       rooms.set(roomId, { permission: a.room_permission, max: a.max_players,
                           members: new Map([[d.clientId, { user: d.user, frame }]]) });
       clientRoom.set(d.clientId, roomId);
@@ -349,21 +349,23 @@ async function runExternalSuite() {
   await waitFor('Aルーム作成', () => W(A).GameState && W(A).GameState.currentRoomId);
   const roomId = W(A).GameState.currentRoomId;
   await waitFor('Aゲーム起動', () => ready(A), 60000);
-  // 入室コードはAが部屋に入った時に自動発行される(ブラウザ側では発行できない)
-  await waitFor('入室コード発行', () => W(A).ExternalLink && W(A).ExternalLink.getJoinCode(), 30000);
+  // 入室コードは数字ルームIDの短縮表現で、ゲーム側だけで変換できる
+  await waitFor('入室コード表示', () => W(A).ExternalLink && W(A).ExternalLink.getJoinCode(), 30000);
   const joinCode = W(A).ExternalLink.getJoinCode();
-  check('入室コードが6文字で自動発行される', /^[A-Z0-9]{6}$/.test(joinCode || ''));
-  log('入室コード: ' + joinCode, 'info');
+  check('入室コードがルームIDより短い', !!joinCode && joinCode.length < roomId.length);
+  check('入室コードを展開すると元のルームIDに戻る',
+    W(A).RoomCode && W(A).RoomCode.decode(joinCode) === roomId);
+  log('ルームID: ' + roomId + ' (' + roomId.length + '桁) -> 入室コード: ' + joinCode + ' (' + (joinCode||'').length + '文字)', 'info');
 
-  // 外部からは部屋を作成できない: 知らないコードでは接続できない
+  // 外部からは部屋を作成できない: GRAVITY側がいないIDでは接続できない
   const badWsResult = await new Promise((resolve) => {
-    const bad = new WebSocket('wss://fall-gras-link.namnam2727.workers.dev/ws?role=external&code=ZZZZZZ&uid=bad_ext&name=Bad');
+    const bad = new WebSocket('wss://fall-gras-link.namnam2727.workers.dev/ws?role=external&room=9999999999999999&uid=bad_ext&name=Bad');
     const timer = setTimeout(() => resolve('timeout'), 10000);
     bad.onopen = () => { clearTimeout(timer); bad.close(); resolve('opened'); };
     bad.onerror = () => { clearTimeout(timer); resolve('error'); };
     bad.onclose = () => { clearTimeout(timer); resolve('closed'); };
   });
-  check('外部からは知らないコードで部屋を作成・入室できない', badWsResult !== 'opened');
+  check('外部からはGRAVITY不在の部屋を作成・入室できない', badWsResult !== 'opened');
 
   // B(GRAVITY側)も同じ短い入室コードでロビーから入室する
   await joinViaUi(B, joinCode);
@@ -486,8 +488,9 @@ async function runNoLinkSuite() {
   }, 15000);
   check('障害時: 位置同期が届く',
     Math.abs(W(B).MultiplayerManager.otherPlayers['1001'].targetPos.x - targetX) < 3);
-  check('障害時: 入室コードは発行されていない(プレイは継続)',
-    !(W(A).ExternalLink && W(A).ExternalLink.getJoinCode()));
+  const nolinkCode = W(A).ExternalLink && W(A).ExternalLink.getJoinCode();
+  check('障害時: 入室コードはゲーム側だけで変換できる',
+    !!nolinkCode && W(A).RoomCode.decode(nolinkCode) === roomId);
   const summary = '結果: PASS ' + passCount + ' / FAIL ' + failCount;
   log(summary, failCount === 0 ? 'pass' : 'fail');
   document.getElementById('summary').textContent = summary;
