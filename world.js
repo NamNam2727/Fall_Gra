@@ -1323,7 +1323,7 @@ function createIconTexture(emojiIcon) {
         if (typeof renderer !== 'undefined' && renderer) emojiTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
         emojiTexture.minFilter = THREE.LinearMipmapLinearFilter;
         emojiTexture.magFilter = THREE.LinearFilter;
-        emojiTexture.userData.emojiIcon = emoji;
+        emojiTexture.userData = { emojiIcon: emoji };
         return emojiTexture;
     }
 
@@ -1343,7 +1343,7 @@ function createIconTexture(emojiIcon) {
     if (typeof renderer !== 'undefined' && renderer) texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
     texture.minFilter = THREE.LinearMipmapLinearFilter;
     texture.magFilter = THREE.LinearFilter;
-    texture.userData.emojiIcon = '';
+    texture.userData = { emojiIcon: '' };
     return texture;
 }
 
