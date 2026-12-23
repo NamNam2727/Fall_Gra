@@ -41,7 +41,7 @@ window.addEventListener('pagehide', function (e) {
 async function initGravitySetup() {
 
     // ★変更: isHost（ルーム作成者かどうか）のフラグを追加
-    const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false, isExternal: false, inviteCode: null };
+    const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false, isExternal: false, joinCode: null };
     window.GameState = State;
 
     const screens = { 
@@ -74,7 +74,7 @@ async function initGravitySetup() {
     // 1. SDKの初期化と確実なタイムアウト処理
     // =========================================
     async function initSDK() {
-        if (gameRunPrepared) return; // 招待コードで外部参加済みならSDK初期化はしない
+        if (gameRunPrepared) return; // 入室コードで外部参加済みならSDK初期化はしない
         if (!window.AgentSDK) {
             console.warn("Gravity SDK not found.");
             fallbackToLocalMode("SDKが見つかりません。");
@@ -169,18 +169,45 @@ async function initGravitySetup() {
     if (btnJoinById) {
         btnJoinById.addEventListener('click', async function() {
             if (roomOperationInProgress || gameRunPrepared) return;
-            const inputId = document.getElementById('input-room-id').value.trim();
-            if (!inputId) {
-                alert("ルームIDを入力してください。");
+            const inputValue = document.getElementById('input-room-id').value.trim();
+            if (!inputValue) {
+                alert("入室コードを入力してください。");
                 return;
             }
-            
+
             roomOperationInProgress = true;
             const originalText = this.innerText;
             this.innerText = "入室中...";
             this.disabled = true;
 
             try {
+                // 6文字の入室コードなら、Cloudflare側でルームIDに解決してから入室する。
+                // それ以外は従来通りルームIDとして直接入室する(併用)。
+                let inputId = inputValue;
+                if (/^[A-Za-z0-9]{6}$/.test(inputValue)) {
+                    const code = inputValue.toUpperCase();
+                    let resolved = null;
+                    try {
+                        // Cloudflareが応答しなくても詰まらないよう5秒で諦める。
+                        // 入室コードは近道で、本体はSDKの入室。失敗したら従来の方法へ案内する。
+                        const linkBase = window.__fallGraLinkBase || 'https://fall-gras-link.namnam2727.workers.dev';
+                        const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                        const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+                        const r = await fetch(linkBase + '/resolve?code=' + encodeURIComponent(code),
+                            controller ? { signal: controller.signal } : undefined);
+                        if (timer) clearTimeout(timer);
+                        const data = await r.json();
+                        if (data && data.ok) resolved = data.roomId;
+                    } catch (e) { /* 解決できなければ下で案内する */ }
+                    if (!resolved) {
+                        alert("入室コードで部屋が見つかりませんでした。コードが間違っているか、部屋が閉じているか、コードの仕組みが一時的に使えません。ルームIDを直接入力するか、公開ルーム一覧から参加してください。");
+                        roomOperationInProgress = false;
+                        this.innerText = originalText;
+                        this.disabled = false;
+                        return;
+                    }
+                    inputId = resolved;
+                }
                 const res = await withTimeout(window.AgentSDK.room.join({ room_id: inputId }), 15000, 'join');
                 if (res && res.errno === 0) {
                     prepareGameRun(inputId, res.data.user_list);
@@ -373,19 +400,21 @@ async function initGravitySetup() {
 
 
     // =========================================
-    // 5. 招待コードで外部から参加(GRAVITYアプリ外)
+    // 5. 入室コードで外部から参加(GRAVITYアプリ外)
+    // 部屋の作成・コード発行はGRAVITY内プレイヤーが部屋に入った時だけ。
+    // ブラウザ側はコードで入室のみ。
     // =========================================
     function joinAsExternal(code, name) {
         if (gameRunPrepared) return;
         const cleanCode = String(code || '').trim().toUpperCase();
         if (!cleanCode) {
-            alert("招待コードを入力してください。");
+            alert("入室コードを入力してください。");
             return;
         }
         const cleanName = String(name || '').trim().slice(0, 20) || 'ゲスト';
         State.isExternal = true;
         State.isLocalMode = false;
-        State.inviteCode = cleanCode;
+        State.joinCode = cleanCode;
         State.userInfo = {
             name: cleanName,
             user_id: 'ext_' + Math.random().toString(36).slice(2, 10),
@@ -394,27 +423,27 @@ async function initGravitySetup() {
         prepareGameRun('external', [State.userInfo]);
     }
 
-    const btnJoinInvite = document.getElementById('btn-join-invite');
-    if (btnJoinInvite) {
-        btnJoinInvite.addEventListener('click', function() {
-            const code = document.getElementById('input-invite-code').value;
+    const btnJoinExternal = document.getElementById('btn-join-external');
+    if (btnJoinExternal) {
+        btnJoinExternal.addEventListener('click', function() {
+            const code = document.getElementById('input-join-code').value;
             const name = document.getElementById('input-external-name').value;
             joinAsExternal(code, name);
         });
     }
 
-    // URLに招待コードが付いていたら入力欄へ入れておく
+    // URLに入室コードが付いていたら入力欄へ入れておく(?code=XXXXXX&name=名前)
     try {
         const params = new URLSearchParams(window.location.search);
-        const inviteParam = params.get('invite');
-        if (inviteParam) {
-            const codeInput = document.getElementById('input-invite-code');
-            if (codeInput) codeInput.value = inviteParam.toUpperCase();
+        const codeParam = params.get('code');
+        if (codeParam) {
+            const codeInput = document.getElementById('input-join-code');
+            if (codeInput) codeInput.value = codeParam.toUpperCase();
             const nameParam = params.get('name');
             if (nameParam) {
                 const nameInput = document.getElementById('input-external-name');
                 if (nameInput) nameInput.value = nameParam;
-                joinAsExternal(inviteParam, nameParam);
+                joinAsExternal(codeParam, nameParam);
             }
         }
     } catch (e) { /* URL解析失敗時は通常起動 */ }

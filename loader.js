@@ -17,7 +17,7 @@
         'map_list.js',
         'maps/map_default.js',
         'world.js',                // mapGenerator + map_manager + player + input + item_system + item_effects + multiplayer + main
-        'external_link.js',        // 招待コードで外部参加するための橋渡し。失敗してもゲームは起動する
+        'external_link.js',        // 入室コードで外部参加するための橋渡し。失敗してもゲームは起動する
         'debug_map.js',
         'debug_item.js'
     ];

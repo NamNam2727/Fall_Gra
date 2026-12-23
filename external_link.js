@@ -1,6 +1,8 @@
 // =====================================
 // external_link.js
-// GRAVITYアプリ外の人が招待コードで部屋に参加するための橋渡し(二重接続方式)。
+// GRAVITYアプリ外の人が短い入室コードで部屋に参加するための橋渡し(二重接続方式)。
+//  部屋の登録と入室コードの発行は、GRAVITY内プレイヤーが部屋に入った時だけ行われる。
+//  入室コードはGRAVITY側・ブラウザ側共通で、どちらもそのコードで入室できる。
 //
 //  - GRAVITY内プレイヤー: 今まで通りSDKで通信し、並行してCloudflareへも接続する。
 //    自分の送信はSDKへ送ったうえで、Cloudflareへも投げる(返事は待たない)。
@@ -13,8 +15,7 @@
 // =====================================
 
 (function () {
-    const LINK_BASE = 'https://fall-gras-link.namnam2727.workers.dev';
-    const LINK_WS = 'wss://fall-gras-link.namnam2727.workers.dev/ws';
+    const LINK_WS = window.__fallGraLinkWs || 'wss://fall-gras-link.namnam2727.workers.dev/ws';
 
     // GRAVITY側から外部参加者へ中継するもの(Worker側の許可リストと合わせる)
     const RELAY_TYPES = new Set([
@@ -33,8 +34,7 @@
     let reconnectTimer = null;
     let reconnectCount = 0;
     let stopped = false;
-    let inviteCode = null;
-    let inviteExpiresAt = 0;
+    let joinCode = null; // GRAVITY側: 部屋に入った時に発行される短い入室コード
 
     function state() { return window.GameState || {}; }
     function isExternal() { return !!state().isExternal; }
@@ -51,7 +51,7 @@
         if (info.portrait) params.set('portrait', info.portrait);
         if (isExternal()) {
             params.set('role', 'external');
-            params.set('code', state().inviteCode || '');
+            params.set('code', state().joinCode || '');
         } else {
             params.set('role', 'gravity');
             params.set('room', state().currentRoomId || '');
@@ -107,13 +107,13 @@
 
     function scheduleReconnect() {
         if (stopped || reconnectTimer) return;
-        // 外部参加者は招待コードの期限内だけ再接続を試みる。
+        // 外部参加者は入室コードが有効な間だけ再接続を試みる。
         // GRAVITY側は部屋にいる間、間隔を空けて試み続ける(失敗しても本編は続く)。
         reconnectCount++;
         const maxTries = isExternal() ? 10 : 60;
         if (reconnectCount > maxTries) {
             if (isExternal()) {
-                log('<span style="color:#ffaaaa;">部屋との接続が切れました。招待コードが期限切れか、部屋が閉じた可能性があります。</span>');
+                log('<span style="color:#ffaaaa;">部屋との接続が切れました。入室コードが無効か、部屋が閉じた可能性があります。</span>');
             }
             return;
         }
@@ -156,6 +156,10 @@
 
     function handleLinkMessage(msg) {
         if (msg.kind === 'welcome') {
+            if (msg.joinCode) {
+                joinCode = msg.joinCode;
+                updateJoinCodeUI();
+            }
             (msg.roster || []).forEach(addRemotePlayer);
         } else if (msg.kind === 'join') {
             addRemotePlayer(msg.user);
@@ -219,7 +223,19 @@
         };
     }
 
-    // 招待コードの発行と表示(GRAVITY側のみ)。メンバーリストの中に置く。
+    // 入室コードの表示(GRAVITY側のみ)。メンバーリストの中に置く。
+    // コードは部屋に入った時に自動で発行され、welcomeで届く。
+    function updateJoinCodeUI() {
+        const codeEl = document.getElementById('external-join-code');
+        const copyBtn = document.getElementById('external-join-copy');
+        const noteEl = document.getElementById('external-join-note');
+        if (codeEl && joinCode) codeEl.innerText = joinCode;
+        if (copyBtn && joinCode) copyBtn.style.display = '';
+        if (noteEl && joinCode) {
+            noteEl.innerText = 'このコードを伝えると、GRAVITY内でもアプリ外のブラウザでも入室できます。';
+        }
+    }
+
     function setupInviteUI() {
         if (isExternal() || state().isLocalMode) return;
         const memberWindow = document.getElementById('member-window');
@@ -229,13 +245,12 @@
         area.id = 'external-invite-area';
         area.style.cssText = 'padding: 10px 15px; border-bottom: 1px solid rgba(255,255,255,0.2); font-family: sans-serif;';
         area.innerHTML = `
-            <div style="color:#fff; font-size:13px; margin-bottom:6px;">GRAVITYアプリ外の人を招待</div>
+            <div style="color:#fff; font-size:13px; margin-bottom:6px;">入室コード（アプリ外の人も参加できます）</div>
             <div style="display:flex; gap:8px; align-items:center;">
-                <button id="external-invite-btn" style="background:#e94560; color:white; border:none; padding:6px 12px; border-radius:6px; font-weight:bold; cursor:pointer; font-size:13px;">招待コードを発行</button>
-                <span id="external-invite-code" style="color:#ffcc00; font-size:18px; font-weight:bold; letter-spacing:2px;"></span>
-                <button id="external-invite-copy" style="display:none; background:#4CAF50; color:white; border:none; padding:4px 10px; border-radius:4px; cursor:pointer; font-size:12px; font-weight:bold;">コピー</button>
+                <span id="external-join-code" style="color:#ffcc00; font-size:22px; font-weight:bold; letter-spacing:3px;">発行中...</span>
+                <button id="external-join-copy" style="display:none; background:#4CAF50; color:white; border:none; padding:4px 10px; border-radius:4px; cursor:pointer; font-size:12px; font-weight:bold;">コピー</button>
             </div>
-            <div id="external-invite-note" style="color:#aaa; font-size:11px; margin-top:6px;"></div>
+            <div id="external-join-note" style="color:#aaa; font-size:11px; margin-top:6px;">部屋に入ると自動で発行されます。</div>
         `;
         const header = memberWindow.querySelector('.member-header');
         if (header) {
@@ -244,44 +259,11 @@
             memberWindow.appendChild(area);
         }
 
-        const btn = area.querySelector('#external-invite-btn');
-        const codeEl = area.querySelector('#external-invite-code');
-        const copyBtn = area.querySelector('#external-invite-copy');
-        const noteEl = area.querySelector('#external-invite-note');
-
-        btn.addEventListener('click', async () => {
-            btn.disabled = true;
-            btn.innerText = '発行中...';
-            try {
-                const res = await fetch(LINK_BASE + '/invite', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ roomId: state().currentRoomId })
-                });
-                const data = await res.json();
-                if (data && data.ok) {
-                    inviteCode = data.code;
-                    inviteExpiresAt = data.expiresAt;
-                    codeEl.innerText = inviteCode;
-                    copyBtn.style.display = '';
-                    const remainMin = Math.max(1, Math.round((inviteExpiresAt - Date.now()) / 60000));
-                    noteEl.innerText = `このコードを渡すと、アプリ外の人がこの部屋に入れます（あと約${remainMin}分有効）。`;
-                    btn.innerText = '招待コードを再表示';
-                } else {
-                    noteEl.innerText = '発行に失敗しました。少し待ってからもう一度押してください。';
-                    btn.innerText = '招待コードを発行';
-                }
-            } catch (e) {
-                noteEl.innerText = '発行に失敗しました。通信環境を確認してください。';
-                btn.innerText = '招待コードを発行';
-            }
-            btn.disabled = false;
-        });
-
+        const copyBtn = area.querySelector('#external-join-copy');
         copyBtn.addEventListener('click', () => {
-            if (!inviteCode) return;
+            if (!joinCode) return;
             const textArea = document.createElement('textarea');
-            textArea.value = inviteCode;
+            textArea.value = joinCode;
             textArea.style.position = 'fixed';
             textArea.style.left = '-9999px';
             document.body.appendChild(textArea);
@@ -294,6 +276,22 @@
             } catch (e) { /* 手で写してもらう */ }
             document.body.removeChild(textArea);
         });
+        updateJoinCodeUI();
+        // コード発行は並行・非同期で、失敗してもGRAVITY側のプレイは止まらない。
+        // 一定時間発行されなければ、従来のルームIDでの入室案内に切り替える。
+        setTimeout(() => {
+            if (joinCode) return;
+            const codeEl = document.getElementById('external-join-code');
+            const noteEl = document.getElementById('external-join-note');
+            if (codeEl) {
+                codeEl.innerText = '発行できませんでした';
+                codeEl.style.fontSize = '14px';
+            }
+            if (noteEl) {
+                noteEl.innerText = '入室コードの仕組みが一時的に使えません。GRAVITY内ではルームID「' +
+                    (state().currentRoomId || '') + '」を伝えて入室してもらってください。';
+            }
+        }, 12000);
     }
 
     // 外部参加者はミニゲーム申請・マップ変更申請をしないので、そのボタンを隠す。
@@ -325,6 +323,6 @@
 
     window.ExternalLink = {
         isExternalId: function (id) { return externalIds.has(String(id)); },
-        getInviteCode: function () { return inviteCode; }
+        getJoinCode: function () { return joinCode; }
     };
 })();
