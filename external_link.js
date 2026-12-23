@@ -61,6 +61,8 @@
         params.set('uid', String(info.user_id));
         params.set('name', info.name || info.user_name || 'Player');
         if (info.portrait) params.set('portrait', info.portrait);
+        // GRAVITY外で選んだアイコン(絵文字)。相手のメンバーリスト等に出る。
+        if (info.icon) params.set('icon', info.icon);
         if (isExternal()) {
             params.set('role', 'external');
             params.set('room', state().currentRoomId || '');
@@ -173,6 +175,7 @@
                 user_id: user.uid,
                 user_name: user.name || 'Player',
                 portrait: user.portrait || '',
+                icon: user.icon || '',
                 isExternal: user.role === 'external'
             });
             const entry = window.MultiplayerManager.otherPlayers[String(user.uid)];

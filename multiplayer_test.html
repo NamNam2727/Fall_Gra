@@ -383,17 +383,61 @@ async function runExternalSuite() {
   check('GRAVITY側も4桁コードで入室できる', W(B).GameState.currentRoomId === roomId);
   await sleep(2000); // Cloudflareへの二重接続が張られるまで待つ
 
+  // 招待アドレス: 末尾にルームIDが入り、メンバーリストからコピーできる
+  const inviteUrl = W(A).buildInviteUrl(roomId);
+  check('招待アドレスの末尾にルームIDが入る',
+    !!inviteUrl && inviteUrl.endsWith('?room=' + roomId));
+  log('招待アドレス: ' + inviteUrl, 'info');
+  D(A).getElementById('member-btn').click();
+  await waitFor('Aメンバーリスト表示', () =>
+    D(A).getElementById('member-window').style.display === 'flex' &&
+    D(A).getElementById('member-invite-copy'), 15000);
+  check('メンバーリストに招待アドレスのコピーがある',
+    !!D(A).getElementById('member-invite-copy'));
+  D(A).getElementById('member-invite-copy').click();
+  await waitFor('招待アドレスのコピー結果表示', () =>
+    (D(A).getElementById('member-invite-status') || {}).textContent?.includes('?room=' + roomId), 15000);
+  check('招待アドレスのコピー結果が表示される',
+    (D(A).getElementById('member-invite-status') || {}).textContent?.includes('?room=' + roomId));
+  D(A).getElementById('member-close-btn').click();
+
+  // 名前+アイコン画面を通って入室する共通手順
+  async function fillProfile(frame, name, icon) {
+    await waitFor('名前+アイコン画面表示', () =>
+      D(frame).getElementById('screen-profile')?.classList.contains('active'), 30000);
+    D(frame).getElementById('input-profile-name').value = name;
+    const iconBtn = [...D(frame).querySelectorAll('.profile-icon-btn')]
+      .find(b => b.getAttribute('data-icon') === icon);
+    if (iconBtn) iconBtn.click();
+    D(frame).getElementById('btn-profile-start').click();
+  }
+
+  // 外部参加者Eは招待アドレス(?room=ルームID)から自動接続する
   const wrap = document.createElement('div');
   wrap.className = 'client';
-  wrap.innerHTML = '<h2>Outside (外部参加者)</h2>';
+  wrap.innerHTML = '<h2>Outside (外部参加者・招待アドレス)</h2>';
   const E = document.createElement('iframe');
   E.title = 'Outside';
   wrap.appendChild(E);
   document.getElementById('clients').appendChild(wrap);
-  E.src = 'index.html?code=' + encodeURIComponent(joinCode) + '&name=Outside&v=' + Date.now();
+  E.src = inviteUrl + '&v=' + Date.now();
 
+  await waitFor('E名前+アイコン画面表示', () =>
+    D(E).getElementById('screen-profile')?.classList.contains('active'), 30000);
+  check('招待アドレスでもまず名前+アイコン画面が出る',
+    D(E).getElementById('screen-profile').classList.contains('active'));
+  // 空欄(空白のみ)では進めない
+  D(E).getElementById('input-profile-name').value = '   ';
+  D(E).getElementById('btn-profile-start').click();
+  await sleep(600);
+  check('空欄の名前では進めない',
+    D(E).getElementById('screen-profile').classList.contains('active') &&
+    (D(E).getElementById('profile-msg') || {}).textContent?.includes('ユーザー名'));
+  await fillProfile(E, 'Outside', '🐶');
   await waitFor('外部参加者のゲーム起動', () => ready(E) && W(E).GameState.isExternal, 60000);
-  check('外部参加者が4桁コードで入室できる', !!(W(E).GameState && W(E).GameState.isExternal));
+  check('外部参加者が招待アドレスから自動入室できる', !!(W(E).GameState && W(E).GameState.isExternal));
+  check('外部参加者の名前とアイコンが保持される',
+    W(E).GameState.userInfo.name === 'Outside' && W(E).GameState.userInfo.icon === '🐶');
 
   const extId = () => String(W(E).GameState.userInfo.user_id);
   await waitFor('GRAVITY側が外部参加者を認識', () =>
@@ -403,6 +447,38 @@ async function runExternalSuite() {
     W(E).MultiplayerManager.otherPlayers['1001'] && W(E).MultiplayerManager.otherPlayers['1002'], 30000);
   check('入室同期: 外部参加者がGRAVITY側2人を認識する',
     !!(W(E).MultiplayerManager.otherPlayers['1001'] && W(E).MultiplayerManager.otherPlayers['1002']));
+  // 選んだ名前とアイコンがGRAVITY側にも見える
+  const seenExt = W(A).MultiplayerManager.otherPlayers[extId()];
+  check('名前とアイコンがGRAVITY側に同期される',
+    !!seenExt && seenExt.name === 'Outside' && seenExt.emojiIcon === '🐶');
+  W(A).updateMemberList();
+  const memberTextA = (D(A).getElementById('member-list-content') || {}).textContent || '';
+  check('メンバーリストに外部参加者の名前とアイコンが出る',
+    memberTextA.includes('Outside') && memberTextA.includes('🐶'));
+
+  // 外部参加者Fは従来の4桁コードURL(?code=&name=)から入室する。
+  // nameが付いていても名前+アイコン画面は省略されず、プリフィルされる。
+  const wrapF = document.createElement('div');
+  wrapF.className = 'client';
+  wrapF.innerHTML = '<h2>Second (外部参加者・4桁コード)</h2>';
+  const F = document.createElement('iframe');
+  F.title = 'Second';
+  wrapF.appendChild(F);
+  document.getElementById('clients').appendChild(wrapF);
+  F.src = 'index.html?code=' + encodeURIComponent(joinCode) + '&name=Second&v=' + Date.now();
+  await waitFor('F名前+アイコン画面表示', () =>
+    D(F).getElementById('screen-profile')?.classList.contains('active'), 30000);
+  check('コードURLのnameはプリフィルされ画面は省略されない',
+    D(F).getElementById('input-profile-name').value === 'Second');
+  await fillProfile(F, 'Second', '🐰');
+  await waitFor('Fゲーム起動', () => ready(F) && W(F).GameState.isExternal, 60000);
+  check('外部参加者が4桁コードで入室できる', !!(W(F).GameState && W(F).GameState.isExternal));
+  const fId = () => String(W(F).GameState.userInfo.user_id);
+  await waitFor('全員がFを認識', () =>
+    W(A).MultiplayerManager.otherPlayers[fId()] && W(E).MultiplayerManager.otherPlayers[fId()], 30000);
+  const seenFbyE = W(E).MultiplayerManager.otherPlayers[fId()];
+  check('他の外部参加者にも名前とアイコンが見える',
+    !!seenFbyE && seenFbyE.name === 'Second' && seenFbyE.emojiIcon === '🐰');
 
   // 全員のCloudflare接続が開いていることを確認してから照合する。
   // (切断・再接続中に送ると、再接続後の送信キューで届くまで時間がかかる)
@@ -486,9 +562,9 @@ async function runExternalSuite() {
   await waitFor('Bにマップ申請が届く', () => W(B).MapManager.state === 'PROPOSING', 15000);
   W(B).MapManager.sendVote(true);
   await waitFor('全員が立体駐車場へ切替', () =>
-    [A, B, E].every(f => W(f).MapManager.currentMapId === 'parking'), 30000);
+    [A, B, E, F].every(f => W(f).MapManager.currentMapId === 'parking'), 30000);
   check('マップ変更: 外部参加者がいても確定し、外部も追従する',
-    W(E).MapManager.currentMapId === 'parking');
+    W(E).MapManager.currentMapId === 'parking' && W(F).MapManager.currentMapId === 'parking');
 
   const summary = '結果: PASS ' + passCount + ' / FAIL ' + failCount;
   log(summary, failCount === 0 ? 'pass' : 'fail');

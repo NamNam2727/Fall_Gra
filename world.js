@@ -1499,6 +1499,7 @@ function initPlayer() {
     let userName = "Player";
     if (window.GameState && window.GameState.userInfo && window.GameState.userInfo.name) {
         userName = window.GameState.userInfo.name;
+        if (window.GameState.userInfo.icon) userName = window.GameState.userInfo.icon + ' ' + userName;
     }
     const nameSprite = createNameSprite(userName);
     player.add(nameSprite);
@@ -2608,6 +2609,13 @@ window.MultiplayerManager = {
                 <span>入室コード: <span id="member-room-id-text">----</span></span>
                 <button id="member-room-id-copy" style="background: #4CAF50; color: white; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; font-weight: bold;">コピー</button>
             </div>
+            <div id="member-invite-info" style="padding: 8px 15px 0 15px; font-family: sans-serif;">
+                <div style="display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: bold; color: #ffcc00;">
+                    <span>招待アドレス</span>
+                    <button id="member-invite-copy" style="background: #4CAF50; color: white; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; font-weight: bold;">アドレスをコピー</button>
+                </div>
+                <div id="member-invite-status" style="font-size: 11px; color: #aaa; margin-top: 4px; word-break: break-all;">開くと名前とアイコンを決めて、この部屋へ自動で入室できます。</div>
+            </div>
             <div class="member-header"><span>ルームメンバー</span><button class="member-close-btn" id="member-close-btn">❌</button></div>
             <div class="member-list" id="member-list-content"></div>
         `;
@@ -2643,6 +2651,52 @@ window.MultiplayerManager = {
             document.body.removeChild(textArea);
         });
 
+        // 招待アドレス(末尾にルームID)のコピー。ページ遷移は起こさない。
+        const inviteCopyBtn = memberWindow.querySelector('#member-invite-copy');
+        inviteCopyBtn.addEventListener('click', () => {
+            const statusEl = document.getElementById('member-invite-status');
+            const roomId = window.GameState ? window.GameState.currentRoomId : '';
+            const inviteUrl = (roomId && !window.GameState.isLocalMode && typeof window.buildInviteUrl === 'function')
+                ? window.buildInviteUrl(roomId) : null;
+            if (!inviteUrl) {
+                if (statusEl) statusEl.innerText = 'この部屋では招待アドレスを作れません。';
+                return;
+            }
+            const showResult = (ok) => {
+                inviteCopyBtn.innerText = ok ? "コピー完了!" : "コピー失敗";
+                inviteCopyBtn.style.background = ok ? "#ffaa00" : "#cc4444";
+                inviteCopyBtn.style.color = ok ? "#000" : "white";
+                if (statusEl) {
+                    statusEl.innerText = ok
+                        ? 'コピーしました: ' + inviteUrl
+                        : 'コピーできませんでした。アドレスを手で写してください: ' + inviteUrl;
+                }
+                setTimeout(() => {
+                    inviteCopyBtn.innerText = "アドレスをコピー";
+                    inviteCopyBtn.style.background = "#4CAF50";
+                    inviteCopyBtn.style.color = "white";
+                }, 2000);
+            };
+            const fallbackCopy = () => {
+                const textArea = document.createElement("textarea");
+                textArea.value = inviteUrl;
+                textArea.style.position = "fixed";
+                textArea.style.left = "-9999px";
+                document.body.appendChild(textArea);
+                textArea.focus();
+                textArea.select();
+                let ok = false;
+                try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+                document.body.removeChild(textArea);
+                showResult(ok);
+            };
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                navigator.clipboard.writeText(inviteUrl).then(() => showResult(true), fallbackCopy);
+            } else {
+                fallbackCopy();
+            }
+        });
+
         window.updateMemberList = function() {
             const listEl = document.getElementById('member-list-content');
             if (!listEl) return;
@@ -2656,7 +2710,8 @@ window.MultiplayerManager = {
                 allUsers.push({
                     user_id: window.GameState.userInfo.user_id,
                     user_name: window.GameState.userInfo.user_name || window.GameState.userInfo.name || "Player",
-                    portrait: window.GameState.userInfo.portrait || window.GameState.userInfo.portait || ""
+                    portrait: window.GameState.userInfo.portrait || window.GameState.userInfo.portait || "",
+                    emojiIcon: window.GameState.userInfo.icon || ""
                 });
             } else {
                 allUsers.push({ user_id: 'local', user_name: "テストプレイヤー (あなた)", portrait: "" });
@@ -2668,7 +2723,8 @@ window.MultiplayerManager = {
                     allUsers.push({
                         user_id: id,
                         user_name: op.name || "Player",
-                        portrait: op.icon || ""
+                        portrait: op.icon || "",
+                        emojiIcon: op.emojiIcon || ""
                     });
                 }
             }
@@ -2706,6 +2762,9 @@ window.MultiplayerManager = {
                 const avatarUrl = user.portrait || user.portait;
                 if (avatarUrl) {
                     icon.style.backgroundImage = `url(${avatarUrl})`;
+                } else if (user.emojiIcon) {
+                    icon.style.backgroundColor = '#fff3c4';
+                    icon.innerText = user.emojiIcon;
                 } else {
                     icon.style.backgroundColor = '#ffaa00';
                     icon.innerText = '👤';
@@ -2784,13 +2843,16 @@ window.MultiplayerManager = {
 
         memberBtn.addEventListener('click', () => { 
             const roomInfoArea = document.getElementById('member-room-info');
+            const inviteInfoArea = document.getElementById('member-invite-info');
             const roomIdText = document.getElementById('member-room-id-text');
             if (window.GameState && window.GameState.currentRoomId && !window.GameState.isLocalMode) {
                 const joinCode = window.__joinCode4 || (window.RoomCode ? window.RoomCode.encode(window.GameState.currentRoomId) : null);
                 roomIdText.innerText = joinCode || window.GameState.currentRoomId;
                 roomInfoArea.style.display = 'flex';
+                if (inviteInfoArea) inviteInfoArea.style.display = '';
             } else {
-                roomInfoArea.style.display = 'none'; 
+                roomInfoArea.style.display = 'none';
+                if (inviteInfoArea) inviteInfoArea.style.display = 'none';
             }
             
             window.updateMemberList(); 
@@ -3192,9 +3254,10 @@ window.MultiplayerManager = {
         const existing = this.otherPlayers[uid];
         if (existing) {
             // 仮登録（move先行）だった場合は本物の名前・アイコンでメッシュを作り直す
-            if (existing.isProvisional && (user.user_name || user.name || user.portrait || user.portait)) {
+            if (existing.isProvisional && (user.user_name || user.name || user.portrait || user.portait || user.icon)) {
                 existing.name = user.user_name || user.name || existing.name;
                 existing.icon = user.portrait || user.portait || existing.icon;
+                existing.emojiIcon = user.icon || existing.emojiIcon || "";
                 const oldMesh = existing.mesh;
                 const newMesh = this.createPlayerMesh(user);
                 if (oldMesh) {
@@ -3231,6 +3294,7 @@ window.MultiplayerManager = {
             id: user.user_id,
             name: user.user_name || user.name || "Player",
             icon: user.portrait || user.portait || "",
+            emojiIcon: user.icon || "",
             mesh: mesh,
             targetPos: new THREE.Vector3(0, 20, 0),
             targetQuat: new THREE.Quaternion(),
@@ -3376,7 +3440,7 @@ window.MultiplayerManager = {
         }
 
         if (typeof window.createNameSprite === 'function') {
-            const nameStr = user.user_name || user.name || "Player";
+            const nameStr = (user.icon ? user.icon + ' ' : '') + (user.user_name || user.name || "Player");
             const nameSprite = window.createNameSprite(nameStr);
             group.add(nameSprite);
         }

@@ -435,6 +435,8 @@ window.sendChatMessage = function(text) {
     let myName = 'Player';
     if (window.GameState && window.GameState.userInfo && window.GameState.userInfo.name) {
         myName = window.GameState.userInfo.name;
+        // GRAVITY外で選んだアイコンを名前の前に付ける
+        if (window.GameState.userInfo.icon) myName = window.GameState.userInfo.icon + ' ' + myName;
     }
 
     window.addLog(`<span style="color: #00ffff;">${myName}:</span> ${text}`, 'chat');

@@ -107,21 +107,110 @@ window.resolveShortCode = async function (code) {
         if (timer) clearTimeout(timer);
     }
 };
+// 外部参加先の部屋にGRAVITY側プレイヤーがいるか確認する。
+// 招待アドレスが古い場合などに、ゲーム画面へ進む前に知らせるため。
+window.checkExternalRoom = async function (roomId) {
+    const base = window.__fallGraLinkBase || 'https://fall-gras-link.namnam2727.workers.dev';
+    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    try {
+        const res = await fetch(base + '/room/check?room=' + encodeURIComponent(roomId),
+            controller ? { signal: controller.signal } : undefined);
+        const data = await res.json().catch(() => null);
+        if (res.ok && data && data.ok) {
+            return data.gravityCount > 0 ? { ok: true } : { ok: false, error: 'room_closed' };
+        }
+        return { ok: false, error: 'unavailable' };
+    } catch (e) {
+        return { ok: false, error: 'unavailable' };
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+};
 window.shortCodeErrorMessage = function (error) {
     if (error === 'too_many') return "コード照会が多すぎます。少し待ってから試してください。";
     if (error === 'not_found') return "その4桁コードの部屋が見つかりません。コードを確認してください。";
     return "4桁コードを照会できませんでした。英字コードやルームIDを直接入力するか、公開ルーム一覧から参加してください。";
 };
 
+// =========================================
+// GRAVITY外起動時の名前+アイコン
+// ブラウザで直接開いた時だけ、起動時に名前入力とアイコン選択(4種)を要求する。
+// GRAVITY内ではSDKのユーザー情報を使うのでこの画面は出さない。
+// 選んだアイコンは外部参加の接続時にCloudflare経由で全員へ同期され、
+// メンバーリストと頭上の名前表示に出る(GRAVITYユーザーのportrait表示は従来通り)。
+// =========================================
+window.ExternalProfile = (function () {
+    const ICONS = ['🐸', '🐱', '🐶', '🐰'];
+    const MAX_NAME_LENGTH = 12;
+    // 空白だけの名前は不可。12文字までに切り詰める。
+    function normalizeName(name) {
+        return String(name == null ? '' : name).trim().slice(0, MAX_NAME_LENGTH);
+    }
+    function normalizeIcon(icon) {
+        return ICONS.includes(icon) ? icon : ICONS[0];
+    }
+    function loadSaved() {
+        try {
+            return {
+                name: normalizeName(localStorage.getItem('fallGraProfileName') || ''),
+                icon: normalizeIcon(localStorage.getItem('fallGraProfileIcon') || '')
+            };
+        } catch (e) {
+            return { name: '', icon: ICONS[0] };
+        }
+    }
+    function save(profile) {
+        try {
+            localStorage.setItem('fallGraProfileName', profile.name);
+            localStorage.setItem('fallGraProfileIcon', profile.icon);
+        } catch (e) { /* 保存できなくても次回入力すればよい */ }
+    }
+    return { ICONS, MAX_NAME_LENGTH, normalizeName, normalizeIcon, loadSaved, save };
+})();
+
+// =========================================
+// 招待アドレス(末尾にルームID)
+// 開くと名前+アイコン入力のあと、その部屋へ自動で接続する。
+// 例: https://namnam2727.github.io/Fall_Gra/?room=98021031110597284
+// アドレスの土台は、GitHub Pages上で開いている時は今のアドレスから、
+// GRAVITY内WebViewなどアドレスが当てにならない時は読み込んだ
+// gravity_setup.js / loader.js のアドレス(github.io)から組み立てる。
+// 本番反映でスクリプトのアドレスが本番リポジトリに変われば自動で合う。
+// =========================================
+window.buildInviteUrl = function (roomId) {
+    const id = String(roomId == null ? '' : roomId).trim();
+    if (!id) return null;
+    let base = null;
+    try {
+        const loc = window.location;
+        if (loc && /^https?:$/.test(loc.protocol) && /\.github\.io$/.test(loc.hostname)) {
+            base = loc.origin + loc.pathname.replace(/[^/]*$/, '');
+        }
+    } catch (e) { /* 下のフォールバックへ */ }
+    if (!base) {
+        try {
+            const scripts = document.getElementsByTagName('script');
+            for (let i = 0; i < scripts.length; i++) {
+                const m = String(scripts[i].src || '').match(/^(https:\/\/[^/]+\.github\.io\/[^/]+\/)/);
+                if (m) { base = m[1]; break; }
+            }
+        } catch (e) { /* 下のフォールバックへ */ }
+    }
+    if (!base) base = 'https://namnam2727.github.io/Fall_Gra/';
+    return base + '?room=' + encodeURIComponent(id);
+};
+
 async function initGravitySetup() {
 
     // ★変更: isHost（ルーム作成者かどうか）のフラグを追加
-    const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false, isExternal: false, joinCode: null };
+    const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false, isExternal: false, joinCode: null, profile: null, isOutside: false };
     window.GameState = State;
 
-    const screens = { 
-        loading: document.getElementById('screen-loading'), 
-        room: document.getElementById('screen-room') 
+    const screens = {
+        loading: document.getElementById('screen-loading'),
+        profile: document.getElementById('screen-profile'),
+        room: document.getElementById('screen-room')
     };
     const roomListContainer = document.getElementById('room-list');
     const msgElement = document.getElementById('loading-msg');
@@ -141,10 +230,84 @@ async function initGravitySetup() {
     let sdkInitStarted = false;          // SDK初期化の二重実行防止
     let fallbackDone = false;
     let roomListGeneration = 0;          // ルーム一覧の古い応答で上書きしない
+    let pendingInviteCode = null;        // 招待アドレス(?room=)/コード(?code=)の自動入室先
+    let pendingAfterProfile = null;      // 名前+アイコン確定後にやること(招待入室/ローカル等)
 
     function showScreen(screenName) {
         Object.values(screens).forEach(s => { if(s) s.classList.remove('active'); });
         if(screens[screenName]) screens[screenName].classList.add('active');
+    }
+
+    // =========================================
+    // GRAVITY外起動時の名前+アイコン画面
+    // 前回入力はプリフィルするが、画面自体は毎回出し、空欄では進めない。
+    // =========================================
+    let selectedProfileIcon = window.ExternalProfile.ICONS[0];
+    function refreshProfileIconSelection() {
+        document.querySelectorAll('.profile-icon-btn').forEach(btn => {
+            btn.classList.toggle('selected', btn.getAttribute('data-icon') === selectedProfileIcon);
+        });
+    }
+    function showProfileScreen(message, prefillName) {
+        State.isOutside = true;
+        const saved = window.ExternalProfile.loadSaved();
+        selectedProfileIcon = saved.icon;
+        const nameInput = document.getElementById('input-profile-name');
+        if (nameInput) {
+            nameInput.value = window.ExternalProfile.normalizeName(prefillName) || saved.name;
+        }
+        refreshProfileIconSelection();
+        const msg = document.getElementById('profile-msg');
+        if (msg) msg.innerText = message || '';
+        showScreen('profile');
+    }
+    document.querySelectorAll('.profile-icon-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            selectedProfileIcon = window.ExternalProfile.normalizeIcon(btn.getAttribute('data-icon'));
+            refreshProfileIconSelection();
+        });
+    });
+    const btnProfileStart = document.getElementById('btn-profile-start');
+    if (btnProfileStart) btnProfileStart.addEventListener('click', () => {
+        const nameInput = document.getElementById('input-profile-name');
+        const name = window.ExternalProfile.normalizeName(nameInput ? nameInput.value : '');
+        if (!name) {
+            const msg = document.getElementById('profile-msg');
+            if (msg) msg.innerText = 'ユーザー名を入力してください。';
+            if (nameInput) nameInput.focus();
+            return; // 空欄(空白のみ含む)では進めない
+        }
+        const profile = { name: name, icon: selectedProfileIcon };
+        State.profile = profile;
+        window.ExternalProfile.save(profile);
+        // ローカルプレイやロビー表示で使う自分の情報にも反映する
+        if (!State.userInfo) State.userInfo = { user_id: 'local_' + Math.random().toString(36).slice(2, 10), portrait: '' };
+        State.userInfo.name = profile.name;
+        State.userInfo.icon = profile.icon;
+        const externalNameInput = document.getElementById('input-external-name');
+        if (externalNameInput) externalNameInput.value = profile.name;
+        const next = pendingAfterProfile;
+        pendingAfterProfile = null;
+        if (next) {
+            next(profile);
+        } else {
+            showOutsideLobby();
+        }
+    });
+
+    // GRAVITY外のロビー: 部屋作成と公開一覧はGRAVITY内だけの機能なので隠し、
+    // 入室コードでの参加とローカルプレイだけを出す。
+    function showOutsideLobby() {
+        State.isOutside = true;
+        ['gravity-join-group', 'create-btn-container', 'room-list-header', 'room-list'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.style.display = 'none';
+        });
+        const label = document.getElementById('external-join-label');
+        if (label && State.profile) {
+            label.innerText = State.profile.icon + ' ' + State.profile.name + ' として参加（4桁コードを入力）';
+        }
+        showScreen('room');
     }
 
     // =========================================
@@ -207,8 +370,10 @@ async function initGravitySetup() {
         if (fallbackDone || gameRunPrepared || externalJoinInProgress || State.isExternal) return;
         fallbackDone = true;
         State.isLocalMode = true;
+        State.isOutside = true;
         const dummyUserId = Math.floor(Math.random() * 10000);
-        State.userInfo = { name: 'Guest_' + dummyUserId, user_id: dummyUserId, portrait: '' };
+        // 名前とアイコンはこのあとの入力画面で決める(空欄では進めない)
+        State.userInfo = { name: '', user_id: dummyUserId, portrait: '', icon: '' };
         
         window.AgentSDK = window.AgentSDK || {};
         window.AgentSDK.room = {
@@ -221,12 +386,14 @@ async function initGravitySetup() {
             getRoomId: async () => ({ room_id: '' })
         };
 
-        if (msgElement) msgElement.innerText = reasonMsg + " オフラインモードで起動します";
-        
+        if (msgElement) msgElement.innerText = reasonMsg + " GRAVITY外として起動します";
+
+        // GRAVITY外では、まず名前+アイコンを決めてからロビーへ進む。
+        // ローカルプレイへ進む場合もこの画面を通る。
         setTimeout(() => {
-            showScreen('room');
-            if (roomListContainer) roomListContainer.innerHTML = '<div class="empty-text">ローカルモードのため一覧は表示されません。</div>';
-        }, 800); 
+            if (gameRunPrepared || externalJoinInProgress || State.isExternal) return;
+            showProfileScreen();
+        }, 800);
     }
 
     // =========================================
@@ -243,6 +410,15 @@ async function initGravitySetup() {
 
     const btnLocalPlay = document.getElementById('btn-local-play');
     if (btnLocalPlay) btnLocalPlay.addEventListener('click', () => {
+        // GRAVITY外ではローカルプレイも名前+アイコン画面を通してから始める
+        if (State.isOutside && !State.profile) {
+            pendingAfterProfile = () => {
+                State.isLocalMode = true;
+                prepareGameRun('local_mode', [State.userInfo]);
+            };
+            showProfileScreen();
+            return;
+        }
         State.isLocalMode = true;
         prepareGameRun('local_mode', [State.userInfo]);
     });
@@ -485,23 +661,35 @@ async function initGravitySetup() {
     // 部屋の作成と4桁コード発行はGRAVITY内プレイヤーが部屋に入った時だけ。
     // ブラウザ側はコードで入室のみ(4桁照会 / 英字コード展開 / ルームID直接)。
     // =========================================
-    async function joinAsExternal(code, name) {
+    // profile は {name, icon}。文字列が来た場合は名前として扱う(旧呼び出し互換)。
+    async function joinAsExternal(code, profile) {
         if (gameRunPrepared || externalJoinInProgress) return;
         const cleanCode = String(code || '').trim().toUpperCase();
         if (!cleanCode) {
             alert("入室コードを入力してください。");
             return;
         }
-        // 照会のawait前に立てる。URL自動入室では直後にinitSDK()が呼ばれるため、
-        // ここで止めないとSDKタイムアウトのローカルフォールバックと競合する。
+        const profileObj = (profile && typeof profile === 'object')
+            ? profile
+            : { name: profile, icon: State.profile ? State.profile.icon : '' };
+        const cleanName = window.ExternalProfile.normalizeName(profileObj.name);
+        if (!cleanName) {
+            // 名前が空欄のままでは外部参加できない。入力画面へ戻す。
+            pendingAfterProfile = (p) => joinAsExternal(cleanCode, p);
+            showProfileScreen('ユーザー名を入力してください。');
+            return;
+        }
+        const cleanIcon = window.ExternalProfile.normalizeIcon(profileObj.icon);
+        // 照会のawait前に立てる。招待アドレスの自動入室ではSDK初期化と
+        // 競合させないため、ここで止める。
         externalJoinInProgress = true;
         const failExternalJoin = (message) => {
             externalJoinInProgress = false;
             alert(message);
-            // URL自動入室に失敗したら、通常のロビー初期化へ戻す
-            if (!sdkInitStarted) initSDK();
+            // 部屋が無い/閉じている等で入れなかったら、コード入力や
+            // ローカルプレイを選べるロビーへ戻す(部屋の作成はできない)。
+            showOutsideLobby();
         };
-        const cleanName = String(name || '').trim().slice(0, 20) || 'ゲスト';
         let roomId = null;
         if (/^[0-9]{4}$/.test(cleanCode)) {
             const resolved = await window.resolveShortCode(cleanCode);
@@ -519,14 +707,26 @@ async function initGravitySetup() {
                 return;
             }
         }
+        // 招待アドレスのルームIDが古い等、GRAVITY側が誰もいない部屋には
+        // 外部だけでは入れない。ゲーム画面へ進む前に確認してロビーへ戻す。
+        const roomCheck = await window.checkExternalRoom(roomId);
+        if (!roomCheck.ok) {
+            failExternalJoin(roomCheck.error === 'unavailable'
+                ? "部屋へ接続できませんでした。通信環境を確認して、もう一度試してください。"
+                : "その部屋は閉じているか、GRAVITY側のプレイヤーがいないため入室できません。招待アドレスや入室コードを確認してください。");
+            return;
+        }
         if (gameRunPrepared) return;
         State.isExternal = true;
+        State.isOutside = true;
         State.isLocalMode = false;
         State.joinCode = cleanCode;
+        State.profile = { name: cleanName, icon: cleanIcon };
         State.userInfo = {
             name: cleanName,
             user_id: 'ext_' + Math.random().toString(36).slice(2, 10),
-            portrait: ''
+            portrait: '',
+            icon: cleanIcon
         };
         prepareGameRun(roomId, [State.userInfo]);
     }
@@ -536,28 +736,43 @@ async function initGravitySetup() {
         btnJoinExternal.addEventListener('click', function() {
             const code = document.getElementById('input-join-code').value;
             const name = document.getElementById('input-external-name').value;
-            joinAsExternal(code, name);
+            // GRAVITY外では名前+アイコン画面を通ってから参加する。
+            // ロビーの名前欄を書き換えた場合はそちらを優先し、アイコンは選択済みのものを使う。
+            if (State.isOutside && !State.profile) {
+                pendingAfterProfile = (p) => joinAsExternal(code, p);
+                showProfileScreen('', name);
+                return;
+            }
+            const icon = State.profile ? State.profile.icon : '';
+            joinAsExternal(code, { name: name, icon: icon });
         });
     }
 
-    // URLに入室コードが付いていたら入力欄へ入れておく(?code=1234&name=名前)
+    // 招待アドレス(?room=ルームID)や入室コード(?code=1234)で開かれたら、
+    // 名前+アイコン入力のあと、その部屋へ自動で接続する(コード入力は省略)。
+    // URLにnameが入っていても入力画面は省略せず、プリフィルだけする。
+    // 部屋の作成はできず、GRAVITY側がいない部屋ならロビーへ戻る。
     try {
         const params = new URLSearchParams(window.location.search);
+        const roomParam = params.get('room');
         const codeParam = params.get('code');
-        if (codeParam) {
+        const inviteCode = roomParam || codeParam;
+        if (inviteCode) {
+            pendingInviteCode = inviteCode;
             const codeInput = document.getElementById('input-join-code');
-            if (codeInput) codeInput.value = codeParam.toUpperCase();
+            if (codeInput) codeInput.value = String(inviteCode).toUpperCase();
             const nameParam = params.get('name');
             if (nameParam) {
                 const nameInput = document.getElementById('input-external-name');
-                if (nameInput) nameInput.value = nameParam;
-                joinAsExternal(codeParam, nameParam);
+                if (nameInput) nameInput.value = window.ExternalProfile.normalizeName(nameParam);
             }
+            pendingAfterProfile = (profile) => joinAsExternal(pendingInviteCode, profile);
+            showProfileScreen('招待された部屋へ入室します。', nameParam);
         }
     } catch (e) { /* URL解析失敗時は通常起動 */ }
 
-    // アプリ開始
-    initSDK();
+    // アプリ開始(招待アドレスで開かれた時は外部参加として扱い、SDK初期化はしない)
+    if (!pendingInviteCode) initSDK();
 }
 
 // gravity_setup.js の読込が DOMContentLoaded より遅れても起動する
