@@ -108,9 +108,13 @@
                     try { socket.send(JSON.stringify({ kind: 'ping' })); } catch (e) {}
                 }
             }, 10000);
-            // 切断中に溜まった送信を流す
+            // 切断中に溜まった送信を流す。ただし古いmoveは流さない
+            // (直後のforceSendPosで現在の絶対座標が届くため、古い位置を
+            //  一瞬でも表示させない)。
             while (pendingSends.length > 0 && socket.readyState === WebSocket.OPEN) {
                 const data = pendingSends.shift();
+                if (data && data.type === 'move' && data.timestamp &&
+                    Date.now() - data.timestamp > 2000) continue;
                 try {
                     socket.send(JSON.stringify({ kind: 'game', data: data }));
                     lastSendAt = Date.now();
@@ -384,6 +388,15 @@
         setupInviteUI();
         hideProposeButtonsForExternal();
         connect();
+        // 非アクティブ中に接続が落ちていたら、復帰時に再接続を試みる。
+        // (pagehideで退室した場合は stopped のまま再接続しない)
+        if (!window.__externalLinkVisibilityAdded) {
+            window.__externalLinkVisibilityAdded = true;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible' || stopped) return;
+                if (!ws && !reconnectTimer) connect();
+            });
+        }
         // バックグラウンド移行は退室扱い(既存仕様)。外部接続も閉じる。
         window.addEventListener('pagehide', () => {
             stopped = true;

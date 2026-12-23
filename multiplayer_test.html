@@ -597,6 +597,35 @@ async function runExternalSuite() {
   const gravMoved = await moveUntil(A, E, '1001', 'z', 20, 'GRAVITY側の位置が外部へ');
   check('位置同期: GRAVITY側の移動が外部に反映される', gravMoved);
 
+  // 座標ズレの復旧: アプリ非アクティブ中に最終位置を取りこぼした状態を模し、
+  // 表示位置と目標位置を大きくずらして静止させても、定期的な絶対座標再送で
+  // 実際の位置へ一致し直すことを両方向で確認する。
+  async function offsetHeal(from, to, seenId, label) {
+    const seen = W(to).MultiplayerManager.otherPlayers[seenId];
+    const pl = getPlayer(from);
+    if (!seen || !seen.mesh || !pl) { log('TIMEOUT: ' + label, 'fail'); failCount++; return false; }
+    seen.mesh.position.x += 30; seen.mesh.position.y += 10;
+    seen.targetPos.x += 30; seen.targetPos.y += 10;
+    const startAt = Date.now();
+    while (Date.now() - startAt < 20000) {
+      const d = Math.hypot(seen.mesh.position.x - pl.position.x,
+        seen.mesh.position.y - pl.position.y, seen.mesh.position.z - pl.position.z);
+      if (d < 2.5) return true;
+      await sleep(250);
+    }
+    log('TIMEOUT: ' + label, 'fail'); failCount++;
+    return false;
+  }
+  const extHeal = await offsetHeal(E, A, extId(), '外部のズレがGRAVITY側で直る');
+  check('座標ズレ: 外部参加者の表示位置が絶対座標へ一致し直す', extHeal);
+  const gravHeal = await offsetHeal(A, E, '1001', 'GRAVITY側のズレが外部で直る');
+  check('座標ズレ: GRAVITY側の表示位置が外部画面で一致し直す', gravHeal);
+  // 復帰時再同期の入口が存在し、呼んでも例外にならないこと
+  let resyncOk = true;
+  try { W(A).MultiplayerManager.resyncPositions(); W(E).MultiplayerManager.resyncPositions(); }
+  catch (e) { resyncOk = false; }
+  check('座標ズレ: 復帰時再同期(resyncPositions)が呼べる', resyncOk);
+
   // マップ変更: 外部参加者がいてもGRAVITY側の投票だけで確定し、外部も追従する
   W(A).MapManager.listIndex = W(A).MapList.findIndex(m => m.id === 'parking');
   W(A).MapManager.proposeMapChange();

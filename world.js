@@ -2593,8 +2593,32 @@ window.MultiplayerManager = {
     syncOverlay: null,
     isSyncing: false,
     syncTimeout: null,
+    _lastResyncAt: 0,
+    _resyncListenerAdded: false,
+
+    // アプリ非アクティブから戻った時に絶対座標で再同期する。
+    // 非アクティブ中はタイマーや描画が止まり、移動メッセージを取りこぼすため、
+    // 復帰時に自分の位置を送り直し、相手の位置も要求し直す。
+    // (バックグラウンド移行で退室扱いになる既存仕様は変えない)
+    resyncPositions: function() {
+        const now = Date.now();
+        if (now - this._lastResyncAt < 1000) return;
+        this._lastResyncAt = now;
+        const gs = window.GameState || {};
+        if (!gs.currentRoomId && !gs.isExternal) return; // ローカルでは何もしない
+        this.forceSendPos();
+        this.requestPositions();
+    },
 
     initUI: function() {
+        if (!this._resyncListenerAdded) {
+            this._resyncListenerAdded = true;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') this.resyncPositions();
+            });
+            window.addEventListener('focus', () => this.resyncPositions());
+            window.addEventListener('pageshow', () => this.resyncPositions());
+        }
         const style = document.createElement('style');
         style.innerHTML = `
             #member-btn { position: absolute; bottom: 210px; right: -2px; padding: 6px 10px 6px 14px; background-color: #fce4b2; border: 2px solid #000; border-radius: 20px 0 0 20px; display: flex; justify-content: center; align-items: center; color: #000; font-size: 13px; font-weight: bold; font-family: sans-serif; box-shadow: -2px 4px 10px rgba(0,0,0,0.2); pointer-events: auto; cursor: pointer; z-index: 100; }
@@ -3040,7 +3064,12 @@ window.MultiplayerManager = {
             const dist = Math.hypot(player.position.x - this.lastSentPos.x, player.position.z - this.lastSentPos.z);
             const yDiff = Math.abs(player.position.y - this.lastSentPos.y);
             
-            if (dist > 0.05 || yDiff > 0.05) {
+            if (now - this.lastSendTime > 2000) {
+                // 静止中も2秒ごとに絶対座標を送り直す。アプリ非アクティブ中に
+                // 最終位置のmoveが失われると、送信側が静止したままでは二度と
+                // 送られず、相手画面でズレた位置に残り続けてしまうため。
+                this.forceSendPos();
+            } else if (dist > 0.05 || yDiff > 0.05) {
                 // 空中(ジャンプ・落下)は上下の動きが速いので送信間隔を半分にする。
                 // 100ms間隔だと頂点付近のサンプルが少なく、相手画面で緩慢に見える。
                 const airborne = (typeof isJumping !== 'undefined' && isJumping);
@@ -3056,6 +3085,13 @@ window.MultiplayerManager = {
         for (const id in this.otherPlayers) {
             const p = this.otherPlayers[id];
             if (p.mesh && p.targetPos && p.hasReceivedFirstPos !== false) {
+                // 表示位置と目標位置が大きく離れていたら補間せず合わせる。
+                // 非アクティブ中に取りこぼした移動やリスポーンで、ズレた位置から
+                // ゆっくり追いかける見え方になるのを防ぐ。
+                if (p.mesh.position.distanceTo(p.targetPos) > 12) {
+                    p.mesh.position.copy(p.targetPos);
+                    if (p.targetQuat) p.mesh.quaternion.copy(p.targetQuat);
+                }
                 const prevY = p.mesh.position.y;
                 p.mesh.position.lerp(p.targetPos, Math.min(1, 15 * delta));
                 // 空中の上下だけは速く寄せる。水平の滑らかさは従来のまま。
@@ -3414,7 +3450,9 @@ window.MultiplayerManager = {
             // ラグ補償 (予測位置の計算)
             // ※P2P環境の時計ズレを考慮し、latencyがマイナスにならないよう Math.max(0, ...) で補正
             const latency = Math.max(0, Date.now() - timestamp);
-            const predictionTime = Math.min(latency, 80);
+            // 非アクティブ中に溜まって遅れて届いた古いmoveは、速度予測をすると
+            // 実際の現在位置からさらにズレる。古いものは予測せず絶対座標として扱う。
+            const predictionTime = latency <= 300 ? Math.min(latency, 80) : 0;
 
             let vx = isFinite(data.vx) ? data.vx : 0;
             let vz = isFinite(data.vz) ? data.vz : 0;
@@ -3452,6 +3490,10 @@ window.MultiplayerManager = {
                 p.mesh.position.copy(p.targetPos);
                 p.mesh.quaternion.copy(p.targetQuat);
                 p.hasReceivedFirstPos = true;
+            } else if (latency > 1000) {
+                // 1秒以上遅れて届いた位置は、補間で追いかけずその場で合わせる
+                p.mesh.position.copy(p.targetPos);
+                if (p.targetQuat) p.mesh.quaternion.copy(p.targetQuat);
             }
 
             p.lastMoveTime = timestamp;
