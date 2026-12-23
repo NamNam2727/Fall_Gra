@@ -1298,15 +1298,34 @@ window.MapManager = {
 // ★チャットの吹き出しを文字数に合わせて自動リサイズ＆折り返し表示に対応
 // =====================================
 
-function createIconTexture() {
+// GRAVITY外で選べるアイコン(絵文字)。これ以外は既定のニコちゃんマークにする。
+const EMOJI_ICONS = ['🐸', '🐱', '🐶', '🐰'];
+
+function createIconTexture(emojiIcon) {
     const canvas = document.createElement('canvas');
     canvas.width = 512; canvas.height = 512;
     const ctx = canvas.getContext('2d');
-    
+    const emoji = EMOJI_ICONS.includes(emojiIcon) ? emojiIcon : '';
+
     ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, 512, 512);
     ctx.beginPath(); ctx.arc(256, 256, 240, 0, Math.PI * 2);
-    ctx.fillStyle = '#FFDD88'; ctx.fill();
+    ctx.fillStyle = emoji ? '#fff3c4' : '#FFDD88'; ctx.fill();
     ctx.lineWidth = 12; ctx.strokeStyle = '#FFAA00'; ctx.stroke();
+
+    if (emoji) {
+        // 外部参加者が選んだアイコンを円盤上面に大きく描く
+        ctx.font = '300px sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(emoji, 256, 268);
+        const emojiTexture = new THREE.CanvasTexture(canvas);
+        emojiTexture.center.set(0.5, 0.5);
+        emojiTexture.rotation = -Math.PI / 2;
+        if (typeof renderer !== 'undefined' && renderer) emojiTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        emojiTexture.minFilter = THREE.LinearMipmapLinearFilter;
+        emojiTexture.magFilter = THREE.LinearFilter;
+        emojiTexture.userData.emojiIcon = emoji;
+        return emojiTexture;
+    }
 
     ctx.fillStyle = '#333333';
     ctx.beginPath(); ctx.arc(180, 320, 30, 0, Math.PI * 2); ctx.fill(); 
@@ -1319,11 +1338,12 @@ function createIconTexture() {
 
     const texture = new THREE.CanvasTexture(canvas);
     texture.center.set(0.5, 0.5);
-    texture.rotation = -Math.PI / 2; 
-    
+    texture.rotation = -Math.PI / 2;
+
     if (typeof renderer !== 'undefined' && renderer) texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
     texture.minFilter = THREE.LinearMipmapLinearFilter;
     texture.magFilter = THREE.LinearFilter;
+    texture.userData.emojiIcon = '';
     return texture;
 }
 
@@ -1487,7 +1507,7 @@ function initPlayer() {
     player.add(baseMesh);
 
     const topGeo = new THREE.CylinderGeometry(playerRadius, playerRadius, 0.2, 32);
-    const defaultIconTexture = createIconTexture();
+    const defaultIconTexture = createIconTexture(window.GameState && window.GameState.userInfo ? window.GameState.userInfo.icon : '');
     const sideMat = new THREE.MeshStandardMaterial({ color: 0xeeeeee, roughness: 0.7 });
     const topMat = new THREE.MeshStandardMaterial({ map: defaultIconTexture, roughness: 0.7 });
     const bottomMat = new THREE.MeshStandardMaterial({ color: 0xeeeeee, roughness: 0.7 });
@@ -3253,13 +3273,24 @@ window.MultiplayerManager = {
 
         const existing = this.otherPlayers[uid];
         if (existing) {
-            // 仮登録（move先行）だった場合は本物の名前・アイコンでメッシュを作り直す
-            if (existing.isProvisional && (user.user_name || user.name || user.portrait || user.portait || user.icon)) {
-                existing.name = user.user_name || user.name || existing.name;
-                existing.icon = user.portrait || user.portait || existing.icon;
-                existing.emojiIcon = user.icon || existing.emojiIcon || "";
+            // 仮登録（move先行）だった場合や、後から名前・アイコンが
+            // 届いて変わった場合は、本物の情報でメッシュを作り直す
+            const incomingName = user.user_name || user.name || "";
+            const incomingPortrait = user.portrait || user.portait || "";
+            const incomingEmoji = user.icon || "";
+            const infoChanged = (incomingName && incomingName !== existing.name) ||
+                (incomingPortrait && incomingPortrait !== existing.icon) ||
+                (incomingEmoji && incomingEmoji !== existing.emojiIcon);
+            if ((existing.isProvisional && (incomingName || incomingPortrait || incomingEmoji)) || infoChanged) {
+                existing.name = incomingName || existing.name;
+                existing.icon = incomingPortrait || existing.icon;
+                existing.emojiIcon = incomingEmoji || existing.emojiIcon || "";
                 const oldMesh = existing.mesh;
-                const newMesh = this.createPlayerMesh(user);
+                const newMesh = this.createPlayerMesh({
+                    user_name: existing.name,
+                    portrait: existing.icon,
+                    icon: existing.emojiIcon
+                });
                 if (oldMesh) {
                     newMesh.position.copy(oldMesh.position);
                     newMesh.quaternion.copy(oldMesh.quaternion);
@@ -3414,7 +3445,7 @@ window.MultiplayerManager = {
 
         const topGeo = new THREE.CylinderGeometry(playerRadius, playerRadius, 0.2, 32);
         let iconTexture = null;
-        if (typeof window.createIconTexture === 'function') iconTexture = window.createIconTexture();
+        if (typeof window.createIconTexture === 'function') iconTexture = window.createIconTexture(user.icon || '');
         const sideMat = new THREE.MeshStandardMaterial({ color: 0xeeeeee, roughness: 0.7 });
         const topMat = new THREE.MeshStandardMaterial({ map: iconTexture, roughness: 0.7 });
         const bottomMat = new THREE.MeshStandardMaterial({ color: 0xeeeeee, roughness: 0.7 });

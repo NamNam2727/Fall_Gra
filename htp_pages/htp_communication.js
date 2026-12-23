@@ -79,10 +79,15 @@ window.HTP_Communication = {
         // ゲーム内のユーザー情報があれば取得（なければデフォルトを使用）
         let myName = 'なむぴょん';
         let myIcon = 'https://cdn.gravity.place/virtual/portrait/online/20250606/07e8cf95-8762-414a-af4c-d2b5bf1be226.png';
+        let myEmojiIcon = '';
         if (window.GameState && window.GameState.userInfo) {
             myName = window.GameState.userInfo.name || window.GameState.userInfo.user_name || myName;
-            myIcon = window.GameState.userInfo.portrait || window.GameState.userInfo.portait || myIcon;
+            myEmojiIcon = window.GameState.userInfo.icon || '';
+            myIcon = window.GameState.userInfo.portrait || window.GameState.userInfo.portait || (myEmojiIcon ? '' : myIcon);
         }
+        const myIconHtml = myIcon
+            ? `<img src="${myIcon}" style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover; margin-right: 10px; border: 1px solid rgba(255,255,255,0.5); background-color: #ffaa00;">`
+            : `<div style="width: 24px; height: 24px; border-radius: 50%; background: #fff3c4; margin-right: 10px; display: flex; justify-content: center; align-items: center; font-size: 14px; border: 1px solid rgba(255,255,255,0.5);">${myEmojiIcon}</div>`;
 
         // UIのDOM構造を生成
         container.innerHTML += `
@@ -135,7 +140,7 @@ window.HTP_Communication = {
                     </div>
                     <div style="padding: 8px; display: flex; flex-direction: column; gap: 6px;">
                         <div style="display: flex; align-items: center; background: rgba(255,255,255,0.1); padding: 6px; border-radius: 6px;">
-                            <img src="${myIcon}" style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover; margin-right: 10px; border: 1px solid rgba(255,255,255,0.5); background-color: #ffaa00;">
+                            ${myIconHtml}
                             <div style="color: white; font-size: 12px; font-weight: bold; flex: 1;">${myName}</div>
                         </div>
                         <div style="display: flex; align-items: center; background: rgba(255,255,255,0.1); padding: 6px; border-radius: 6px;">

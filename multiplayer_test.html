@@ -455,6 +455,41 @@ async function runExternalSuite() {
   const memberTextA = (D(A).getElementById('member-list-content') || {}).textContent || '';
   check('メンバーリストに外部参加者の名前とアイコンが出る',
     memberTextA.includes('Outside') && memberTextA.includes('🐶'));
+  // データ保持だけでなく実際の描画を見る: メンバーリストのアイコン要素そのものと、
+  // キャラクター円盤上面のテクスチャ(既定はニコちゃんマーク)に絵文字が入っているか。
+  const memberIconOf = (f, name) => {
+    W(f).updateMemberList();
+    const items = [...D(f).querySelectorAll('#member-list-content .member-item')];
+    const it = items.find(el => (el.querySelector('.member-name') || {}).textContent === name);
+    const ic = it ? it.querySelector('.member-icon') : null;
+    return ic ? { text: ic.textContent, bg: ic.style.backgroundImage } : null;
+  };
+  const puckEmojiOfMesh = (mesh) => {
+    if (!mesh) return null;
+    for (const child of mesh.children) {
+      if (child.isMesh && Array.isArray(child.material) && child.material.length === 3) {
+        const map = child.material[1].map;
+        return map && map.userData ? (map.userData.emojiIcon || '') : null;
+      }
+    }
+    return null;
+  };
+  const puckEmojiOf = (f, id) => {
+    const op = W(f).MultiplayerManager.otherPlayers[id];
+    return op ? puckEmojiOfMesh(op.mesh) : null;
+  };
+  const selfPuckEmoji = (f) => {
+    const pl = W(f).eval('typeof player !== "undefined" ? player : null');
+    return puckEmojiOfMesh(pl);
+  };
+  const memberIconA = memberIconOf(A, 'Outside');
+  check('描画: GRAVITY側メンバーリストのアイコン要素が絵文字になる',
+    !!memberIconA && memberIconA.text === '🐶' && !memberIconA.bg);
+  check('描画: GRAVITY側から見た外部参加者の円盤上面が絵文字になる',
+    puckEmojiOf(A, extId()) === '🐶');
+  const memberIconE = memberIconOf(E, 'Outside');
+  check('描画: 外部参加者自身のメンバーリストと円盤上面が絵文字になる',
+    !!memberIconE && memberIconE.text === '🐶' && selfPuckEmoji(E) === '🐶');
 
   // 外部参加者Fは従来の4桁コードURL(?code=&name=)から入室する。
   // nameが付いていても名前+アイコン画面は省略されず、プリフィルされる。
@@ -479,6 +514,12 @@ async function runExternalSuite() {
   const seenFbyE = W(E).MultiplayerManager.otherPlayers[fId()];
   check('他の外部参加者にも名前とアイコンが見える',
     !!seenFbyE && seenFbyE.name === 'Second' && seenFbyE.emojiIcon === '🐰');
+  // Fは途中入室(roster経由)でEを受け取り、Eは新規joinでFを受け取る。両方の描画を見る。
+  await waitFor('FがEを認識', () => W(F).MultiplayerManager.otherPlayers[extId()], 30000);
+  check('描画: 途中入室(roster)でも相手の円盤上面が絵文字になる',
+    puckEmojiOf(F, extId()) === '🐶');
+  check('描画: 新規joinでも相手の円盤上面が絵文字になる',
+    puckEmojiOf(E, fId()) === '🐰' && puckEmojiOf(A, fId()) === '🐰');
 
   // 全員のCloudflare接続が開いていることを確認してから照合する。
   // (切断・再接続中に送ると、再接続後の送信キューで届くまで時間がかかる)
@@ -565,6 +606,50 @@ async function runExternalSuite() {
     [A, B, E, F].every(f => W(f).MapManager.currentMapId === 'parking'), 30000);
   check('マップ変更: 外部参加者がいても確定し、外部も追従する',
     W(E).MapManager.currentMapId === 'parking' && W(F).MapManager.currentMapId === 'parking');
+
+  // GRAVITY外ローカル起動: 招待アドレスなしで開き、名前+アイコン画面のあと
+  // ロビーの「ローカルでプレイ」から1人用で始まること(通信なし)。
+  async function makeRawClient(title, src) {
+    const wrap = document.createElement('div');
+    wrap.className = 'client';
+    wrap.innerHTML = '<h2>' + title + '</h2>';
+    const frame = document.createElement('iframe');
+    frame.title = title;
+    wrap.appendChild(frame);
+    document.getElementById('clients').appendChild(wrap);
+    frame.src = src;
+    return frame;
+  }
+  const L = await makeRawClient('Local (GRAVITY外ローカル)', 'index.html?v=' + Date.now());
+  await fillProfile(L, 'Local', '🐱');
+  await waitFor('L GRAVITY外ロビー表示', () =>
+    D(L).getElementById('screen-room').classList.contains('active'), 30000);
+  const localBtnL = D(L).getElementById('btn-local-play');
+  check('ローカル: GRAVITY外ロビーにローカルプレイの選択肢が出る(部屋作成は出ない)',
+    !!localBtnL && localBtnL.style.display !== 'none' &&
+    D(L).getElementById('create-btn-container').style.display === 'none');
+  localBtnL.click();
+  await waitFor('Lローカルゲーム起動', () => ready(L) && W(L).GameState.isLocalMode, 60000);
+  const memberIconL = memberIconOf(L, 'Local');
+  check('ローカル: マップ表示・自分の名前/アイコンで1人用起動できる',
+    W(L).GameState.isLocalMode && !!W(L).MapManager.currentMapId &&
+    selfPuckEmoji(L) === '🐱' && !!memberIconL && memberIconL.text === '🐱');
+
+  // 閉じた部屋の招待アドレスで開いた場合も、ロビーへ戻ってローカルを選べること
+  const G = await makeRawClient('Closed (閉じた部屋の招待)', 'index.html?room=9999999999999998&v=' + Date.now());
+  await waitFor('G名前+アイコン画面表示', () =>
+    D(G).getElementById('screen-profile')?.classList.contains('active'), 30000);
+  W(G).alert = () => {}; // 入室不可のalertで検証を止めない
+  await fillProfile(G, 'Closed', '🐸');
+  await waitFor('Gロビーへ戻る', () =>
+    D(G).getElementById('screen-room').classList.contains('active'), 30000);
+  const localBtnG = D(G).getElementById('btn-local-play');
+  check('ローカル: 閉じた部屋の招待から戻ったロビーでもローカルを選べる',
+    !!localBtnG && localBtnG.style.display !== 'none');
+  localBtnG.click();
+  await waitFor('Gローカルゲーム起動', () => ready(G) && W(G).GameState.isLocalMode, 60000);
+  check('ローカル: 閉じた部屋の招待からでも1人用起動できる',
+    W(G).GameState.isLocalMode && selfPuckEmoji(G) === '🐸');
 
   const summary = '結果: PASS ' + passCount + ' / FAIL ' + failCount;
   log(summary, failCount === 0 ? 'pass' : 'fail');

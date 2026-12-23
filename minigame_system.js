@@ -197,7 +197,8 @@ Object.assign(window.MinigameManager, {
                     allUsers.push({
                         user_id: String(window.GameState.userInfo.user_id),
                         name: window.GameState.userInfo.name || window.GameState.userInfo.user_name || "Player",
-                        portrait: window.GameState.userInfo.portrait || window.GameState.userInfo.portait || ""
+                        portrait: window.GameState.userInfo.portrait || window.GameState.userInfo.portait || "",
+                        emojiIcon: window.GameState.userInfo.icon || ""
                     });
                 } else {
                     allUsers.push({ user_id: 'local', name: 'Player', portrait: '' });
@@ -209,7 +210,8 @@ Object.assign(window.MinigameManager, {
                         allUsers.push({
                             user_id: String(op.id),
                             name: op.name || "Player",
-                            portrait: op.icon || ""
+                            portrait: op.icon || "",
+                            emojiIcon: op.emojiIcon || ""
                         });
                     }
                 }
@@ -225,6 +227,7 @@ Object.assign(window.MinigameManager, {
                             id: uidStr,
                             name: u.name,
                             icon: u.portrait,
+                            emojiIcon: u.emojiIcon || "",
                             scoreText: "", 
                             scoreValue: null, 
                             statusText: "", 
@@ -865,7 +868,8 @@ Object.assign(window.MinigameManager, {
             allUsers.push({
                 user_id: String(window.GameState.userInfo.user_id),
                 name: window.GameState.userInfo.name || window.GameState.userInfo.user_name || "Player",
-                portrait: window.GameState.userInfo.portrait || window.GameState.userInfo.portait || ""
+                portrait: window.GameState.userInfo.portrait || window.GameState.userInfo.portait || "",
+                emojiIcon: window.GameState.userInfo.icon || ""
             });
         } else {
             allUsers.push({ user_id: 'local', name: 'Player', portrait: '' });
@@ -877,7 +881,8 @@ Object.assign(window.MinigameManager, {
                 allUsers.push({
                     user_id: String(op.id),
                     name: op.name || "Player",
-                    portrait: op.icon || ""
+                    portrait: op.icon || "",
+                    emojiIcon: op.emojiIcon || ""
                 });
             }
         }
@@ -902,6 +907,7 @@ Object.assign(window.MinigameManager, {
                     id: uidStr,
                     name: u.name,
                     icon: u.portrait,
+                    emojiIcon: u.emojiIcon || "",
                     scoreText: "", 
                     scoreValue: null, 
                     statusText: "", 
@@ -1592,7 +1598,7 @@ window.MinigameUI = {
             .result-item.error { opacity: 0.6; background: rgba(100, 100, 100, 0.3); border-color: #888; }
             
             .result-rank { width: 30px; font-size: 18px; font-weight: bold; text-align: center; color: white; margin-right: 10px; }
-            .result-icon { width: 40px; height: 40px; border-radius: 50%; background-color: #555; background-size: cover; background-position: center; border: 2px solid rgba(255,255,255,0.5); margin-right: 15px; flex-shrink: 0; }
+            .result-icon { width: 40px; height: 40px; border-radius: 50%; background-color: #555; background-size: cover; background-position: center; border: 2px solid rgba(255,255,255,0.5); margin-right: 15px; flex-shrink: 0; display: flex; justify-content: center; align-items: center; font-size: 22px; }
             .result-name { flex: 1; color: white; font-size: 16px; font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
             
             .result-score-container { display: flex; flex-direction: column; align-items: flex-end; margin-left: 10px; min-width: 60px; }
@@ -1774,6 +1780,7 @@ window.MinigameUI = {
             const iconEl = document.createElement('div');
             iconEl.className = 'result-icon';
             if (data.icon) iconEl.style.backgroundImage = `url(${data.icon})`;
+            else if (data.emojiIcon) { iconEl.style.backgroundColor = '#fff3c4'; iconEl.innerText = data.emojiIcon; }
             else iconEl.innerText = '👤';
 
             const nameEl = document.createElement('div');
@@ -2169,7 +2176,7 @@ window.HowToPlay = {
             });
         }
         if (!iconTexture && typeof window.createIconTexture === 'function') {
-            iconTexture = window.createIconTexture();
+            iconTexture = window.createIconTexture(window.GameState && window.GameState.userInfo ? window.GameState.userInfo.icon : '');
         }
 
         const topGeo = new THREE.CylinderGeometry(pRadius, pRadius, 0.2, 32);
@@ -2183,6 +2190,7 @@ window.HowToPlay = {
         let userName = "Player";
         if (window.GameState && window.GameState.userInfo) {
             userName = window.GameState.userInfo.name || window.GameState.userInfo.user_name || "Player";
+            if (window.GameState.userInfo.icon) userName = window.GameState.userInfo.icon + ' ' + userName;
         }
 
         if (typeof window.createNameSprite === 'function') {

@@ -307,6 +307,15 @@ async function initGravitySetup() {
         if (label && State.profile) {
             label.innerText = State.profile.icon + ' ' + State.profile.name + ' として参加（4桁コードを入力）';
         }
+        // ローカルプレイ(1人用)もここから選べることを分かりやすくする
+        const localBtn = document.getElementById('btn-local-play');
+        if (localBtn) {
+            localBtn.style.display = 'block';
+            localBtn.style.background = '#2a2a35';
+            localBtn.style.color = '#fff';
+            localBtn.style.borderColor = '#ffcc00';
+            localBtn.innerText = 'ローカルでプレイ (1人用・通信なし)';
+        }
         showScreen('room');
     }
 
