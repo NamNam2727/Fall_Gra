@@ -35,6 +35,9 @@
     let heartbeatTimer = null;
     let reconnectTimer = null;
     let reconnectCount = 0;
+    let connectCount = 0;
+    let closeCount = 0;
+    let lastCloseCode = null;
     let stopped = false;
     // 接続が切れている間に送ろうとした分を捨てず、再接続後に流す。
     // (切断中に送ったチャットや移動がそのまま消えるのを防ぐ)
@@ -79,8 +82,10 @@
             return;
         }
         ws = socket;
+        connectCount++;
 
         socket.addEventListener('open', () => {
+            if (ws !== socket) return; // 置き換え済みの古い接続は無視する
             reconnectCount = 0;
             if (heartbeatTimer) clearInterval(heartbeatTimer);
             // タイマーが間引かれる環境でもWorker側の無通信切断に当たらないよう短めに送る
@@ -109,6 +114,7 @@
         });
 
         socket.addEventListener('message', (event) => {
+            if (ws !== socket) return; // 置き換え済みの古い接続は無視する
             lastRecvAt = Date.now();
             let msg;
             try { msg = JSON.parse(event.data); } catch (e) { return; }
@@ -116,9 +122,20 @@
             handleLinkMessage(msg);
         });
 
-        socket.addEventListener('close', () => {
+        socket.addEventListener('close', (event) => {
+            closeCount++;
+            lastCloseCode = event && typeof event.code === 'number' ? event.code : null;
+            // 自分より新しい接続が既にある場合、古い接続の切断で再接続を
+            // 予約すると、新しい接続をWorker側で置き換え返してしまい、
+            // 同じuid同士で接続を取り合うループになる。古い接続は無視する。
+            if (ws !== socket) return;
             if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-            if (ws === socket) ws = null;
+            ws = null;
+            // Workerが「同じuidの新しい接続に置き換えた」(4000) と閉じた場合は
+            // 再接続しない。再接続すると今度はこちらが相手を置き換え返し、
+            // 別タブ・前回検証の残りクライアントと取り合いになって
+            // チャットや位置が届いたり届かなかったりする。
+            if (lastCloseCode === 4000) { stopped = true; return; }
             scheduleReconnect();
         });
         socket.addEventListener('error', () => {
@@ -380,6 +397,10 @@
             return {
                 readyState: ws ? ws.readyState : -1,
                 reconnectCount: reconnectCount,
+                connectCount: connectCount,
+                closeCount: closeCount,
+                lastCloseCode: lastCloseCode,
+                stopped: stopped,
                 pendingSends: pendingSends.length,
                 lastSendAt: lastSendAt,
                 lastRecvAt: lastRecvAt,

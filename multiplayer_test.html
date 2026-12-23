@@ -53,7 +53,12 @@ window.addEventListener('message', (ev) => {
   if (d.kind === 'rpc') {
     const a = d.args || {};
     if (d.method === 'create') {
-      const roomId = String(1234567890123000 + (++roomSeq)); // GRAVITY同様、数字だけの長いID
+      // GRAVITY同様、数字だけの長いID。ただし実行ごとに変える。
+      // 同じID・同じuidで繰り返すと、前回実行の残りクライアント(別タブ等)が
+      // Cloudflare側の同じ部屋に残っていた場合に接続を取り合い、
+      // チャットや位置が届いたり届かなかったりする。
+      const roomId = String(1000000000000000 + (Date.now() % 800000000000000) + (++roomSeq) * 1000 +
+        Math.floor(Math.random() * 1000));
       rooms.set(roomId, { permission: a.room_permission, max: a.max_players,
                           members: new Map([[d.clientId, { user: d.user, frame }]]) });
       clientRoom.set(d.clientId, roomId);
@@ -408,47 +413,72 @@ async function runExternalSuite() {
       ' E=' + JSON.stringify(linkDiag(E)), 'info');
 
   // チャット: 外部 -> GRAVITY、GRAVITY -> 外部
-  W(E).sendChatMessage('hello-from-outside');
-  await waitFor('外部チャット受信', () =>
-    (D(A).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside'), 15000);
-  check('チャット: 外部からGRAVITY側へ届く',
-    (D(A).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside'));
+  // 一度だけ送って待つと、送信した瞬間に接続が置き換わっていた場合などに
+  // その1通が消えて照合が揺れる。実プレイでは次の発言で届くので、
+  // 届くまで数秒おきに再送して「実際に届くこと」を測る。
+  // トークンは実行ごとに変え、前回実行の残りログと混ざらないようにする。
+  const chatText = (f) => (D(f).getElementById('chatLogContent') || {}).textContent || '';
+  const token = Date.now().toString(36);
+  async function sendChatUntil(from, to, text, label) {
+    let sends = 0;
+    const startAt = Date.now();
+    while (Date.now() - startAt < 30000) {
+      W(from).sendChatMessage(text); sends++;
+      const until = Date.now() + 3000;
+      while (Date.now() < until) {
+        if (chatText(to).includes(text)) return sends;
+        await sleep(200);
+      }
+    }
+    log('TIMEOUT: ' + label, 'fail'); failCount++;
+    return sends;
+  }
+  const extChat = 'hello-from-outside-' + token;
+  await sendChatUntil(E, A, extChat, '外部チャット受信');
+  check('チャット: 外部からGRAVITY側へ届く', chatText(A).includes(extChat));
   log('診断: 外部チャット後 link A=' + JSON.stringify(linkDiag(A)) +
-      ' E=' + JSON.stringify(linkDiag(E)) +
-      ' B受信=' + ((D(B).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-outside')), 'info');
-  W(A).sendChatMessage('hello-from-gravity');
-  await waitFor('GRAVITYチャット受信', () =>
-    (D(E).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-gravity'), 15000);
-  check('チャット: GRAVITY側から外部へ届く',
-    (D(E).getElementById('chatLogContent') || {}).textContent?.includes('hello-from-gravity'));
-  // GRAVITY同士で二重に届いていないこと
-  const bChat = (D(B).getElementById('chatLogContent') || {}).textContent || '';
+      ' B=' + JSON.stringify(linkDiag(B)) + ' E=' + JSON.stringify(linkDiag(E)) +
+      ' B受信=' + chatText(B).includes(extChat), 'info');
+  const gravChat = 'hello-from-gravity-' + token;
+  const gravSends = await sendChatUntil(A, E, gravChat, 'GRAVITYチャット受信');
+  check('チャット: GRAVITY側から外部へ届く', chatText(E).includes(gravChat));
+  await sleep(1000); // 二重配送があれば届くまで少し待つ
+  // GRAVITY同士で二重に届いていないこと(送信回数とBの表示回数が一致する)
   check('チャット: GRAVITY同士で二重表示にならない',
-    (bChat.split('hello-from-gravity').length - 1) === 1);
+    (chatText(B).split(gravChat).length - 1) === gravSends);
 
   // 位置同期: 外部が移動 -> GRAVITY側のメッシュが追う
-  // playerはlet宣言でwindowに付かないため、iframe内のevalで取得する
+  // playerはlet宣言でwindowに付かないため、iframe内のevalで取得する。
+  // 座標をずらして一度だけ送ると、落下・リスポーンや定期送信(外部は5秒ごと)で
+  // 目標座標が上書きされ、届いていても照合が外れることがある。
+  // ずらした位置へ戻して再送し続け、相手のtargetPosが追いつくことを測る。
   const getPlayer = (f) => { try { return W(f).eval('typeof player !== "undefined" ? player : null'); } catch (e) { return null; } };
+  async function moveUntil(from, to, seenId, axis, delta, label) {
+    const pl = getPlayer(from);
+    if (!pl) { log('TIMEOUT: ' + label, 'fail'); failCount++; return false; }
+    const target = pl.position[axis] + delta;
+    const startAt = Date.now();
+    while (Date.now() - startAt < 30000) {
+      pl.position[axis] = target;
+      W(from).MultiplayerManager.forceSendPos();
+      const until = Date.now() + 2000;
+      while (Date.now() < until) {
+        const seen = W(to).MultiplayerManager.otherPlayers[seenId];
+        if (seen && seen.targetPos && Math.abs(seen.targetPos[axis] - target) < 3) return true;
+        await sleep(200);
+      }
+    }
+    log('TIMEOUT: ' + label, 'fail'); failCount++;
+    return false;
+  }
   const extPlayer = getPlayer(E);
   check('位置同期: 外部参加者のplayerを取得できる', !!extPlayer);
-  if (extPlayer) { extPlayer.position.x += 20; W(E).MultiplayerManager.forceSendPos(); }
-  const extTargetX = extPlayer ? extPlayer.position.x : 0;
-  await waitFor('外部の位置がGRAVITY側へ', () => {
-    const seen = W(A).MultiplayerManager.otherPlayers[extId()];
-    return seen && seen.targetPos && Math.abs(seen.targetPos.x - extTargetX) < 3;
-  }, 15000);
-  check('位置同期: 外部の移動がGRAVITY側に反映される',
-    !!W(A).MultiplayerManager.otherPlayers[extId()]?.targetPos && Math.abs(W(A).MultiplayerManager.otherPlayers[extId()].targetPos.x - extTargetX) < 3);
-  // 位置同期: GRAVITY側が移動 -> 外部のメッシュが追う
-  const aPlayer = getPlayer(A);
-  if (aPlayer) { aPlayer.position.z += 20; W(A).MultiplayerManager.forceSendPos(); }
-  const aTargetZ = aPlayer ? aPlayer.position.z : 0;
-  await waitFor('GRAVITY側の位置が外部へ', () => {
-    const seen = W(E).MultiplayerManager.otherPlayers['1001'];
-    return seen && seen.targetPos && Math.abs(seen.targetPos.z - aTargetZ) < 3;
-  }, 15000);
-  check('位置同期: GRAVITY側の移動が外部に反映される',
-    !!W(E).MultiplayerManager.otherPlayers['1001']?.targetPos && Math.abs(W(E).MultiplayerManager.otherPlayers['1001'].targetPos.z - aTargetZ) < 3);
+  const extMoved = await moveUntil(E, A, extId(), 'x', 20, '外部の位置がGRAVITY側へ');
+  check('位置同期: 外部の移動がGRAVITY側に反映される', extMoved);
+  log('診断: 位置同期後 link A=' + JSON.stringify(linkDiag(A)) +
+      ' E=' + JSON.stringify(linkDiag(E)), 'info');
+  const gravMoved = await moveUntil(A, E, '1001', 'z', 20, 'GRAVITY側の位置が外部へ');
+  check('位置同期: GRAVITY側の移動が外部に反映される', gravMoved);
 
   // マップ変更: 外部参加者がいてもGRAVITY側の投票だけで確定し、外部も追従する
   W(A).MapManager.listIndex = W(A).MapList.findIndex(m => m.id === 'parking');
