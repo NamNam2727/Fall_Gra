@@ -918,6 +918,35 @@
         if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
     }
 
+    // 落下リスポーンは旗（スポーン設定地点）へ。旗未設定・ブロックなしの時は
+    // movePlayerToSpawnの既定（0,20,0）へ戻す。歩行・飛行どちらでも同じ。
+    function wrapCreativeRespawn() {
+        if (!window.MapManager || window.MapManager.__creativeRespawnWrapped) return;
+        window.MapManager.__creativeRespawnWrapped = true;
+        const original = window.MapManager.respawnPlayer;
+        window.MapManager.respawnPlayer = function () {
+            if (!isCreative()) return original.apply(this, arguments);
+            movePlayerToSpawn();
+            if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
+            if (typeof window.setIsJumping === 'function') window.setIsJumping(true);
+            if (window.MultiplayerManager &&
+                typeof window.MultiplayerManager.forceSendPos === 'function') {
+                window.MultiplayerManager.forceSendPos();
+            }
+        };
+        // 飛行（観戦扱い）は通常の落下判定を通らずy=-30で高さだけ戻されるため、
+        // クリエイティブ中は落下を監視して旗地点へ戻す。歩行も同じ経路で統一。
+        if (!window.__creativeFallWatch) {
+            window.__creativeFallWatch = setInterval(() => {
+                if (!isCreative()) return;
+                if (typeof player === 'undefined' || !player) return;
+                if (player.position.y < -20) {
+                    window.MapManager.respawnPlayer();
+                }
+            }, 100);
+        }
+    }
+
     let spawnMarker = null;
     function updateSpawnMarker() {
         if (typeof scene === 'undefined' || !scene || typeof THREE === 'undefined') return;
@@ -1862,6 +1891,7 @@
         }
 
         setupCreativeUI();
+        wrapCreativeRespawn();
         wrapCameraPitch();
         setupFaceTap();
         wrapCreativeSend();
