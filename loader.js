@@ -18,6 +18,7 @@
         'maps/map_default.js',
         'world.js',                // mapGenerator + map_manager + player + input + item_system + item_effects + multiplayer + main
         'external_link.js',        // 入室コードで外部参加するための橋渡し。失敗してもゲームは起動する
+        'creative.js',             // クリエイティブモードとオリジナルマップQR。失敗してもゲームは起動する
         'debug_map.js',
         'debug_item.js'
     ];
@@ -27,7 +28,7 @@
 
     // 読込に失敗してもゲーム本体は起動できる任意スクリプト。
     // これ以外 (必須) が失敗したら起動を止めてエラー表示する (A13)
-    const optionalScripts = ['debug_map.js', 'debug_item.js', 'sound.js', 'external_link.js'];
+    const optionalScripts = ['debug_map.js', 'debug_item.js', 'sound.js', 'external_link.js', 'creative.js'];
 
     // ==========================================
     // ローディングUIの作成と表示
@@ -175,6 +176,9 @@
                 try { window.initExternalLink(); } catch (e) { console.warn('外部参加の初期化に失敗:', e); }
             }
 
+            if (typeof window.initCreativeMode === 'function') {
+                try { window.initCreativeMode(); } catch (e) { console.warn('クリエイティブモードの初期化に失敗:', e); }
+            }
             window.__fallGraGameReady = true;
 
             requestAnimationFrame(initFuncs.animate);

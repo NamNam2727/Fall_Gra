@@ -204,7 +204,7 @@ window.buildInviteUrl = function (roomId) {
 async function initGravitySetup() {
 
     // ★変更: isHost（ルーム作成者かどうか）のフラグを追加
-    const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false, isExternal: false, joinCode: null, profile: null, isOutside: false };
+    const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false, isExternal: false, joinCode: null, profile: null, isOutside: false, isCreative: false };
     window.GameState = State;
 
     const screens = {
@@ -430,6 +430,28 @@ async function initGravitySetup() {
         }
         State.isLocalMode = true;
         prepareGameRun('local_mode', [State.userInfo]);
+    });
+
+    // クリエイティブモード（マップメイク）。SDK連携はOFFで、
+    // 遊ぶには一度タイトルに戻る。作成者はGRAVITYで作業している最初の1人。
+    function enterCreativeMode() {
+        State.isCreative = true;
+        State.isLocalMode = true;
+        window.__creativeEntry = {
+            mode: 'host',
+            roomId: null,
+            isGravityUser: !State.isOutside && !!State.userInfo
+        };
+        prepareGameRun('creative_local', [State.userInfo]);
+    }
+    const btnCreativeMode = document.getElementById('btn-creative-mode');
+    if (btnCreativeMode) btnCreativeMode.addEventListener('click', () => {
+        if (State.isOutside && !State.profile) {
+            pendingAfterProfile = () => enterCreativeMode();
+            showProfileScreen();
+            return;
+        }
+        enterCreativeMode();
     });
 
     const btnJoinById = document.getElementById('btn-join-by-id');
@@ -765,7 +787,21 @@ async function initGravitySetup() {
         const params = new URLSearchParams(window.location.search);
         const roomParam = params.get('room');
         const codeParam = params.get('code');
-        const inviteCode = roomParam || codeParam;
+        const creativeParam = params.get('creative');
+        if (creativeParam) {
+            // 共同クリエイトの招待アドレス。名前+アイコンのあと、
+            // SDKを使わずCloudflare経由でその部屋へ入る。
+            pendingInviteCode = creativeParam;
+            pendingAfterProfile = () => {
+                State.isCreative = true;
+                State.isLocalMode = true;
+                State.isOutside = true;
+                window.__creativeEntry = { mode: 'guest', roomId: creativeParam, isGravityUser: false };
+                prepareGameRun(creativeParam, [State.userInfo]);
+            };
+            showProfileScreen('共同クリエイトの部屋へ入室します。', params.get('name'));
+        }
+        const inviteCode = creativeParam ? null : (roomParam || codeParam);
         if (inviteCode) {
             pendingInviteCode = inviteCode;
             const codeInput = document.getElementById('input-join-code');

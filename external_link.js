@@ -33,7 +33,7 @@
     // GRAVITY側から外部参加者へ中継するもの(Worker側の許可リストと合わせる)
     const RELAY_TYPES = new Set([
         'move', 'chat', 'pos_req', ...MINIGAME_TYPES, ...ITEM_TYPES,
-        'map_propose', 'map_vote', 'map_cancel', 'map_sync_current'
+        'map_propose', 'map_vote', 'map_cancel', 'map_sync_current', 'map_custom_meta'
     ]);
     // 外部参加者が送れるもの(マップ変更の申請・投票だけは外部からはしない)
     const EXTERNAL_SEND_TYPES = new Set([
@@ -87,7 +87,8 @@
         mg_reply_score: 20000,
         mg_request_score: 15000,
         mg_plugin_sync: 10000,    // 終了通知等が次のゲームに当たらないように
-        map_sync_current: 15000   // 最新だけ残す。古い確定でマップを戻さない
+        map_sync_current: 15000,  // 最新だけ残す。古い確定でマップを戻さない
+        map_custom_meta: 50000    // 申請受付中なら有効
     };
     function pendingExpired(entry, now) {
         const data = entry.data;

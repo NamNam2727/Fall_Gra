@@ -1,0 +1,1800 @@
+// =====================================
+// creative.js
+// クリエイティブモード（マップメイク）とオリジナルマップQR。
+//
+// 仕様（2026-12-24 ユーザー確定）:
+//  - タイトル画面の別枠ボタンから入室。SDK連携はOFFで、遊ぶには
+//    一度タイトルに戻る。最初は何もブロックがなく何も置けない。
+//    読み込みボタンからフラット（縦×横入力・厚さ1ブロック・初期30×30）
+//    かQRマップ読み込みを選ぶ。
+//  - アイテムスロットをタップすると選択パネル（削除／フル／坂道8方向／
+//    歩行・飛行切り替え／空＝テストプレイ／スポーン＝現在地と向き）。
+//    ブロックの面タップで適用。右上にカメラ角度ボタン⇧⇩。
+//    補助機能（元に戻す・範囲塗り・対称）は入れない。
+//  - サイズ・高さ上限なし。端が消えたり下面が増減したらその都度
+//    サイズを更新する（内部座標は負方向にも拡張できる絶対座標）。
+//  - 容量ゲージ常時表示（圧縮後バイト数/2,300）。超過しても作れるが
+//    QR保存は不可。圧縮はお絵描きバトルと同じ pako deflate、
+//    QRはバイトモード・誤り訂正L・800px。
+//  - QR保存: ユーザー名のみ登録（ID不要）、スポーン含む、マップ名なし。
+//    保存前に全体プレビューを回転させて角度を選び、右にスクリーン
+//    ショット、左にQR、上にアイコンと名前の合成画像を長押し保存。
+//    再保存制限なし。Androidユーザーも保存可だが表記は作成者名。
+//  - 複数人クリエイト: マルチプレイ申請でCloudflareアドレス共有。
+//    招待された全員が編集可。作成者はGRAVITYで作業している最初の1人。
+//  - 通常部屋ではマップ変更メニューの読み込むボタンからQR読込→申請→
+//    投票（申請はAndroid不可）。データはゲーム中のみCloudflareの
+//    部屋に載せ、全員が受け取って切り替わる。
+//  - 作業中データはlocalStorageにも保存し、起動時に残っていれば
+//    前回の続きから作るか確認する。
+//
+// ライブラリ（pako / QRCode / jsQR）はお絵描きバトルと同じグローバル
+// API前提で、CDNから任意読み込みする。失敗してもゲームは起動する。
+// =====================================
+
+(function () {
+    'use strict';
+
+    const QR_LIMIT = 2300;
+    const LINK_BASE = window.__fallGraLinkBase || 'https://fall-gras-link.namnam2727.workers.dev';
+    const LINK_WS = window.__fallGraLinkWs || 'wss://fall-gras-link.namnam2727.workers.dev/ws';
+    const SLOPE_DIRS = ['east', 'west', 'south', 'north', 'northeast', 'northwest', 'southeast', 'southwest'];
+    const SLOPE_LABELS = { east: '東', west: '西', south: '南', north: '北', northeast: '北東', northwest: '北西', southeast: '南東', southwest: '南西' };
+    const SLOPE_ARROWS = { east: '➡', west: '⬅', south: '⬇', north: '⬆', northeast: '↗', northwest: '↖', southeast: '↘', southwest: '↙' };
+    const WORK_STORAGE_KEY = 'fallGraCreativeWorkV1';
+
+    // ==========================================
+    // ライブラリの任意読み込み
+    // ==========================================
+    const LIB_URLS = {
+        pako: 'https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js',
+        QRCode: 'https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js',
+        jsQR: 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js'
+    };
+    const libPromises = {};
+    function loadLib(name) {
+        if (window[name]) return Promise.resolve(true);
+        if (libPromises[name]) return libPromises[name];
+        libPromises[name] = new Promise((resolve) => {
+            const script = document.createElement('script');
+            script.src = LIB_URLS[name];
+            script.onload = () => resolve(!!window[name]);
+            script.onerror = () => { libPromises[name] = null; resolve(false); };
+            document.head.appendChild(script);
+        });
+        return libPromises[name];
+    }
+    function ensureLibs(names) {
+        return Promise.all(names.map(loadLib)).then((r) => r.every(Boolean));
+    }
+
+    // ==========================================
+    // マップコーデック（QR・サーバー・localStorage共通）
+    // 形式（deflate前）:
+    //   'FGCM' + version(1) + 作者名(u8長+UTF-8)
+    //   + スポーン x,z,y(各i32, 絶対座標・yは半ブロック単位)
+    //   + スポーン向き(i16, センチラジアン)
+    //   + サイズ W,H,D(各varint) + セル列(y,x,z順に
+    //     0=空 / 1=フル / 2〜9=坂道8方向。坂道は底面セルにだけ書く)
+    // ブロック座標は最小値が0になるよう正規化し、スポーンは
+    // 正規化後の座標で書く（範囲外スポーンも相対値として保持）。
+    // ==========================================
+    function writeVarint(out, value) {
+        let v = value >>> 0;
+        do {
+            let b = v & 0x7f;
+            v >>>= 7;
+            if (v) b |= 0x80;
+            out.push(b);
+        } while (v);
+    }
+    function readVarint(bytes, pos) {
+        let value = 0, shift = 0;
+        while (pos.i < bytes.length) {
+            const b = bytes[pos.i++];
+            value |= (b & 0x7f) << shift;
+            if (!(b & 0x80)) return value >>> 0;
+            shift += 7;
+            if (shift > 28) break;
+        }
+        throw new Error('bad varint');
+    }
+    function writeI32(out, value) {
+        const v = value | 0;
+        out.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff);
+    }
+    function readI32(bytes, pos) {
+        if (pos.i + 4 > bytes.length) throw new Error('short data');
+        const v = bytes[pos.i] | (bytes[pos.i + 1] << 8) |
+            (bytes[pos.i + 2] << 16) | (bytes[pos.i + 3] << 24);
+        pos.i += 4;
+        return v;
+    }
+    function utf8Encode(text) {
+        return Array.from(new TextEncoder().encode(String(text || '')));
+    }
+    function utf8Decode(bytes) {
+        return new TextDecoder().decode(new Uint8Array(bytes));
+    }
+
+    // blocks: Map "x,y,z" -> {type:'full'|'slope', dir}
+    // spawn: {x, z, y, angle}（絶対座標、yは半ブロック単位）
+    function normalizeBlocks(blocks, spawn) {
+        if (!blocks || blocks.size === 0) {
+            return {
+                size: [0, 0, 0], blocks: [],
+                spawn: spawn ? { x: spawn.x | 0, z: spawn.z | 0, y: spawn.y | 0, angle: spawn.angle || 0 }
+                    : { x: 0, z: 0, y: 2, angle: 0 },
+                origin: { x: 0, y: 0, z: 0 }
+            };
+        }
+        let minX = Infinity, minY = Infinity, minZ = Infinity;
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        for (const [key, cell] of blocks) {
+            const [x, y, z] = key.split(',').map(Number);
+            const top = y + (cell.type === 'slope' ? 2 : 1) - 1;
+            if (x < minX) minX = x; if (x > maxX) maxX = x;
+            if (y < minY) minY = y; if (top > maxY) maxY = top;
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+        }
+        const list = [];
+        for (const [key, cell] of blocks) {
+            const [x, y, z] = key.split(',').map(Number);
+            const entry = [x - minX, y - minY, z - minZ, cell.type];
+            if (cell.type === 'slope') entry.push(cell.dir || 'east');
+            list.push(entry);
+        }
+        list.sort((a, b) => a[1] - b[1] || a[0] - b[0] || a[2] - b[2]);
+        return {
+            size: [maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1],
+            blocks: list,
+            spawn: spawn
+                ? { x: (spawn.x | 0) - minX, z: (spawn.z | 0) - minZ, y: (spawn.y | 0) - minY, angle: spawn.angle || 0 }
+                : { x: Math.floor((maxX - minX + 1) / 2), z: Math.floor((maxZ - minZ + 1) / 2), y: maxY - minY + 1, angle: 0 },
+            origin: { x: minX, y: minY, z: minZ }
+        };
+    }
+
+    function encodeRaw(map) {
+        // map: {author, blocks(Map), spawn}
+        const norm = normalizeBlocks(map.blocks, map.spawn);
+        const out = [0x46, 0x47, 0x43, 0x4d, 1]; // 'FGCM' + v1
+        let authorText = String(map.author || '');
+        let authorBytes = utf8Encode(authorText);
+        while (authorBytes.length > 60 && authorText.length > 0) {
+            authorText = authorText.slice(0, -1);
+            authorBytes = utf8Encode(authorText);
+        }
+        out.push(authorBytes.length);
+        for (const b of authorBytes) out.push(b);
+        writeI32(out, norm.spawn.x);
+        writeI32(out, norm.spawn.z);
+        writeI32(out, norm.spawn.y);
+        const centi = Math.round((norm.spawn.angle || 0) * 100);
+        out.push(centi & 0xff, (centi >> 8) & 0xff);
+        writeVarint(out, norm.size[0]);
+        writeVarint(out, norm.size[1]);
+        writeVarint(out, norm.size[2]);
+        const [W, H, D] = norm.size;
+        if (W > 0 && H > 0 && D > 0) {
+            const cells = new Uint8Array(W * H * D);
+            for (const b of norm.blocks) {
+                const idx = (b[1] * W + b[0]) * D + b[2];
+                cells[idx] = b[3] === 'slope'
+                    ? 2 + Math.max(0, SLOPE_DIRS.indexOf(b[4] || 'east'))
+                    : 1;
+            }
+            for (let i = 0; i < cells.length; i++) out.push(cells[i]);
+        }
+        return new Uint8Array(out);
+    }
+
+    function decodeRaw(bytes) {
+        if (!bytes || bytes.length < 6 ||
+            bytes[0] !== 0x46 || bytes[1] !== 0x47 || bytes[2] !== 0x43 || bytes[3] !== 0x4d) {
+            throw new Error('not a Fall Gras custom map');
+        }
+        if (bytes[4] !== 1) throw new Error('unsupported version');
+        const pos = { i: 5 };
+        const authorLen = bytes[pos.i++];
+        if (pos.i + authorLen > bytes.length) throw new Error('short author');
+        const author = utf8Decode(bytes.slice(pos.i, pos.i + authorLen));
+        pos.i += authorLen;
+        const spawnX = readI32(bytes, pos);
+        const spawnZ = readI32(bytes, pos);
+        const spawnY = readI32(bytes, pos);
+        if (pos.i + 2 > bytes.length) throw new Error('short spawn');
+        let centi = bytes[pos.i] | (bytes[pos.i + 1] << 8);
+        if (centi > 32767) centi -= 65536;
+        pos.i += 2;
+        const W = readVarint(bytes, pos);
+        const H = readVarint(bytes, pos);
+        const D = readVarint(bytes, pos);
+        // 展開爆発対策: セル総数と残りバイト数が一致すること
+        const total = W * H * D;
+        if (!isFinite(total) || total < 0 || total > 4000000) throw new Error('map too large');
+        if (bytes.length - pos.i < total) throw new Error('short cells');
+        const blocks = new Map();
+        let idx = pos.i;
+        for (let y = 0; y < H; y++) {
+            for (let x = 0; x < W; x++) {
+                for (let z = 0; z < D; z++) {
+                    const v = bytes[idx++];
+                    if (v === 1) {
+                        blocks.set(x + ',' + y + ',' + z, { type: 'full' });
+                    } else if (v >= 2 && v <= 9) {
+                        blocks.set(x + ',' + y + ',' + z,
+                            { type: 'slope', dir: SLOPE_DIRS[v - 2] });
+                    }
+                }
+            }
+        }
+        return {
+            author: author,
+            blocks: blocks,
+            spawn: { x: spawnX, z: spawnZ, y: spawnY, angle: centi / 100 },
+            size: [W, H, D]
+        };
+    }
+
+    function deflateBytes(raw) {
+        if (!window.pako) throw new Error('pako not loaded');
+        return window.pako.deflate(raw, { level: 9 });
+    }
+    function inflateBytes(data) {
+        if (!window.pako) throw new Error('pako not loaded');
+        return window.pako.inflate(data);
+    }
+    function encodeMap(map) {
+        return deflateBytes(encodeRaw(map));
+    }
+    function decodeMap(data) {
+        return decodeRaw(inflateBytes(data));
+    }
+    function bytesToBase64(bytes) {
+        let bin = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return btoa(bin);
+    }
+    function base64ToBytes(text) {
+        const bin = atob(String(text || ''));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+    }
+    function hashText(text) {
+        let h = 0x811c9dc5;
+        const s = String(text || '');
+        for (let i = 0; i < s.length; i++) {
+            h ^= s.charCodeAt(i);
+            h = Math.imul(h, 0x01000193);
+        }
+        return (h >>> 0).toString(16);
+    }
+
+    window.CustomMapCodec = {
+        QR_LIMIT: QR_LIMIT,
+        SLOPE_DIRS: SLOPE_DIRS,
+        encodeRaw: encodeRaw,
+        decodeRaw: decodeRaw,
+        encodeMap: encodeMap,
+        decodeMap: decodeMap,
+        normalizeBlocks: normalizeBlocks,
+        bytesToBase64: bytesToBase64,
+        base64ToBytes: base64ToBytes,
+        hashText: hashText,
+        loadLib: loadLib,
+        ensureLibs: ensureLibs
+    };
+
+    // ==========================================
+    // 共通ヘルパー
+    // ==========================================
+    function gameState() { return window.GameState || {}; }
+    function myInfo() { return gameState().userInfo || {}; }
+    function myName() {
+        const info = myInfo();
+        return info.name || info.user_name || 'Player';
+    }
+    function isExternalPlayer() { return !!gameState().isExternal; }
+    function log(html) {
+        if (typeof window.addLog === 'function') window.addLog(html, 'sys');
+    }
+    function escapeHtml(text) {
+        return String(text == null ? '' : text)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+    function blockSize() {
+        return typeof window.blockSize === 'number' ? window.blockSize : 4.0;
+    }
+
+    // 正規化済みマップを通常プレイ用データとして登録する。
+    // 既存のマップ変更申請・プレビュー・リスポーンの仕組みをそのまま使う。
+    function registerCustomMap(decoded) {
+        const norm = normalizeBlocks(decoded.blocks, decoded.spawn);
+        window.MapData_custom = { size: norm.size, blocks: norm.blocks };
+        const title = (decoded.author || 'だれか') + 'のオリジナルマップ';
+        let entry = (window.MapList || []).find((m) => m.id === 'custom');
+        if (!entry) {
+            entry = { id: 'custom', title: title, script: '', description: '', spawnGrid: { row: 0, col: 0 } };
+            window.MapList.push(entry);
+        }
+        entry.title = title;
+        entry.description = 'プレイヤーが作ったオリジナルマップです。';
+        entry.spawnGrid = {
+            row: Math.max(0, Math.min(norm.size[0] - 1, norm.spawn.x)),
+            col: Math.max(0, Math.min(norm.size[2] - 1, norm.spawn.z))
+        };
+        entry.spawnAngle = (norm.spawn.angle || 0) + Math.PI;
+        entry.spawnYUnits = norm.spawn.y;
+        return { entry: entry, norm: norm, title: title };
+    }
+
+    // ==========================================
+    // QR画像の読み込み（お絵描きバトルと同じ多段スキャン）
+    // ==========================================
+    function scanQrImage(img) {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0);
+        const tryDecode = (x, y, w, h) => {
+            try {
+                const d = ctx.getImageData(x, y, w, h);
+                return window.jsQR(d.data, d.width, d.height);
+            } catch (e) { return null; }
+        };
+        let code = tryDecode(0, 0, canvas.width, canvas.height);
+        if (!code) code = tryDecode(0, 0, Math.floor(canvas.width * 0.6), canvas.height);
+        if (!code) {
+            const sCanvas = document.createElement('canvas');
+            sCanvas.width = Math.max(1, Math.floor(canvas.width / 2));
+            sCanvas.height = Math.max(1, Math.floor(canvas.height / 2));
+            const sCtx = sCanvas.getContext('2d', { willReadFrequently: true });
+            sCtx.drawImage(canvas, 0, 0, sCanvas.width, sCanvas.height);
+            try {
+                const d = sCtx.getImageData(0, 0, Math.floor(sCanvas.width * 0.6), sCanvas.height);
+                code = window.jsQR(d.data, d.width, d.height);
+            } catch (e) { /* 次のエラー表示へ */ }
+        }
+        return code;
+    }
+
+    function loadQrMapFromFile(file) {
+        return ensureLibs(['pako', 'jsQR']).then((ok) => {
+            if (!ok) throw new Error('QR読み込みの準備ができていません。通信環境を確認してください。');
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        try {
+                            const code = scanQrImage(img);
+                            if (!code || !code.binaryData || code.binaryData.length === 0) {
+                                reject(new Error('QRコードが見つかりませんでした。画像がぼやけていないか確認してください。'));
+                                return;
+                            }
+                            const decoded = decodeMap(new Uint8Array(code.binaryData));
+                            resolve(decoded);
+                        } catch (e) {
+                            reject(new Error('マップデータの復元に失敗しました。オリジナルマップのQR画像か確認してください。'));
+                        }
+                    };
+                    img.onerror = () => reject(new Error('画像を読み込めませんでした。'));
+                    img.src = event.target.result;
+                };
+                reader.onerror = () => reject(new Error('ファイルを読み込めませんでした。'));
+                reader.readAsDataURL(file);
+            });
+        });
+    }
+
+    function pickQrFile(onDecoded) {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.style.display = 'none';
+        document.body.appendChild(input);
+        input.addEventListener('change', () => {
+            const file = input.files && input.files[0];
+            document.body.removeChild(input);
+            if (!file) return;
+            loadQrMapFromFile(file).then(onDecoded).catch((e) => {
+                alert(e.message || 'QRの読み込みに失敗しました。');
+            });
+        });
+        input.click();
+    }
+
+    // ==========================================
+    // 通常部屋: オリジナルマップ申請
+    // データ本体はゲーム中のみCloudflareの部屋に載せ、
+    // 申請・確定通知には作者名とハッシュだけを流す。
+    // ==========================================
+    let currentCustomMeta = null; // {author, hash} 確定済みで今いるオリジナルマップ
+    let pendingCustomMeta = null; // 申請中・読み込み直後のオリジナルマップ
+    let loadedCustomMeta = null;  // MapData_custom に入っているデータのメタ
+
+    function uploadCustomMap(base64, author) {
+        const roomId = gameState().currentRoomId;
+        if (!roomId) return Promise.reject(new Error('部屋に入っていません。'));
+        return fetch(LINK_BASE + '/room/custom-map?room=' + encodeURIComponent(roomId), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                uid: String(myInfo().user_id || ''),
+                data: base64,
+                author: author || ''
+            })
+        }).then((res) => res.json().catch(() => null)).then((data) => {
+            if (!data || !data.ok) throw new Error('マップデータをサーバーへ載せられませんでした。');
+            return data;
+        });
+    }
+    function fetchCustomMap(meta) {
+        const roomId = gameState().currentRoomId;
+        if (!roomId) return Promise.reject(new Error('no room'));
+        return fetch(LINK_BASE + '/room/custom-map?room=' + encodeURIComponent(roomId))
+            .then((res) => res.json().catch(() => null))
+            .then((data) => {
+                if (!data || !data.ok || !data.data) throw new Error('custom map not found');
+                if (meta && meta.hash && data.hash && meta.hash !== data.hash) {
+                    throw new Error('custom map hash mismatch');
+                }
+                return ensureLibs(['pako']).then((ok) => {
+                    if (!ok) throw new Error('pako not loaded');
+                    const decoded = decodeMap(base64ToBytes(data.data));
+                    registerCustomMap(decoded);
+                    loadedCustomMeta = { author: decoded.author, hash: data.hash || hashText(data.data) };
+                    return decoded;
+                });
+            });
+    }
+    function hasCustomData(meta) {
+        return !!window.MapData_custom && !!loadedCustomMeta &&
+            (!meta || !meta.hash || loadedCustomMeta.hash === meta.hash);
+    }
+
+    function setupCustomMapProposal() {
+        const mm = window.MapManager;
+        if (!mm || mm.__customMapWrapped) return;
+        mm.__customMapWrapped = true;
+
+        // 受信側でオリジナルマップ申請が「知らないマップ」として
+        // 捨てられないよう、入れ物を先に登録しておく。
+        // データが届いたら registerCustomMap が題名などを上書きする。
+        if (window.MapList && !window.MapList.some((m) => m.id === 'custom')) {
+            window.MapList.push({
+                id: 'custom',
+                title: 'オリジナルマップ',
+                script: '',
+                description: '「オリジナルマップを読み込む」からQR画像を選ぶと申請できます。',
+                spawnGrid: { row: 0, col: 0 }
+            });
+        }
+
+        // スポーンの高さも記録通り使う（列の地面に寄せない）
+        if (typeof mm.getSpawnPosition === 'function' && !mm.__customSpawnWrapped) {
+            mm.__customSpawnWrapped = true;
+            const originalSpawn = mm.getSpawnPosition.bind(mm);
+            mm.getSpawnPosition = function (mapId) {
+                const pos = originalSpawn(mapId);
+                if (mapId === 'custom' && pos) {
+                    const entry = (window.MapList || []).find((m) => m.id === 'custom');
+                    if (entry && typeof entry.spawnYUnits === 'number') {
+                        pos.y = entry.spawnYUnits * (blockSize() / 2) + 0.5;
+                    }
+                }
+                return pos;
+            };
+        }
+
+        // マップ選択ウィンドウに「読み込む」ボタンを付ける。
+        // 申請できるのはGRAVITY側だけなので、Android参加者には出さない。
+        const mapWindow = document.getElementById('map-window');
+        if (mapWindow && !document.getElementById('map-load-custom-btn')) {
+            const btn = document.createElement('button');
+            btn.id = 'map-load-custom-btn';
+            btn.innerText = '📷 オリジナルマップを読み込む';
+            btn.style.cssText = 'width:100%; padding:12px; background:#7b1fa2; color:white;' +
+                'font-size:15px; font-weight:bold; border:none; border-radius:8px;' +
+                'cursor:pointer; margin-top:10px; box-shadow:0 4px 10px rgba(0,0,0,0.4);';
+            const startBtn = document.getElementById('map-start-btn');
+            if (startBtn && startBtn.parentNode) {
+                startBtn.parentNode.insertBefore(btn, startBtn.nextSibling);
+            }
+            if (isExternalPlayer()) btn.style.display = 'none';
+            btn.addEventListener('click', () => {
+                if (isExternalPlayer()) return;
+                pickQrFile((decoded) => {
+                    try {
+                        const base64 = bytesToBase64(encodeMap(decoded));
+                        const meta = { author: decoded.author, hash: hashText(base64) };
+                        registerCustomMap(decoded);
+                        loadedCustomMeta = meta;
+                        pendingCustomMeta = meta;
+                        uploadCustomMap(base64, decoded.author).then(() => {
+                            const idx = window.MapList.findIndex((m) => m.id === 'custom');
+                            if (idx >= 0) mm.listIndex = idx;
+                            mm.renderCurrentMap();
+                            log('<span style="color:#e1bee7;">' +
+                                escapeHtml(decoded.author || 'だれか') +
+                                'のオリジナルマップを読み込みました。「このマップに変更する」で申請できます。</span>');
+                        }).catch((e) => alert(e.message));
+                    } catch (e) {
+                        alert('マップデータの処理に失敗しました。');
+                    }
+                });
+            });
+        }
+
+        const originalPropose = mm.proposeMapChange.bind(mm);
+        mm.proposeMapChange = function () {
+            const mapData = window.MapList && window.MapList[mm.listIndex];
+            if (mapData && mapData.id === 'custom') {
+                if (isExternalPlayer()) return; // 申請はAndroid不可
+                if (!pendingCustomMeta && !currentCustomMeta) {
+                    alert('先にオリジナルマップを読み込んでください。');
+                    return;
+                }
+                mm.__proposingCustomMeta = pendingCustomMeta || currentCustomMeta;
+            } else {
+                mm.__proposingCustomMeta = null;
+            }
+            originalPropose();
+            if (mm.currentProposal && mm.__proposingCustomMeta) {
+                mm.currentProposal.custom = mm.__proposingCustomMeta;
+                // 申請メッセージは既に送られているため、メタ情報だけ追送する。
+                // 受信側はこれでデータ取得を始める（投票自体は通常通り）。
+                if (window.MultiplayerManager) {
+                    window.MultiplayerManager.sendData({
+                        type: 'map_custom_meta',
+                        custom: mm.__proposingCustomMeta,
+                        timestamp: mm.currentProposal.timestamp
+                    });
+                }
+                // 1人部屋では即確定するので、その場合も現在メタを確定させる
+                if (mm.currentMapId === 'custom') {
+                    currentCustomMeta = mm.__proposingCustomMeta;
+                }
+            }
+        };
+
+        const originalReceive = mm.receiveProposal.bind(mm);
+        mm.receiveProposal = function (proposal) {
+            if (proposal && proposal.mapId === 'custom') {
+                const meta = proposal.custom || pendingCustomMeta;
+                if (meta && !hasCustomData(meta)) {
+                    fetchCustomMap(meta).then(() => originalReceive(proposal))
+                        .catch(() => originalReceive(proposal)); // 投票は進め、確定時に再取得する
+                    return;
+                }
+            }
+            originalReceive(proposal);
+        };
+
+        const originalExecute = mm.executeMapChange.bind(mm);
+        mm.executeMapChange = function (mapId, options) {
+            if (mapId === 'custom') {
+                const meta = (mm.currentProposal && mm.currentProposal.custom) ||
+                    pendingCustomMeta || currentCustomMeta;
+                if (meta && !hasCustomData(meta)) {
+                    fetchCustomMap(meta).then(() => {
+                        currentCustomMeta = meta;
+                        originalExecute(mapId, options);
+                    }).catch(() => {
+                        log('<span style="color:#ffaaaa;">オリジナルマップのデータを受け取れませんでした。</span>');
+                    });
+                    return;
+                }
+                if (meta) currentCustomMeta = meta;
+            }
+            originalExecute(mapId, options);
+        };
+
+        const originalHandle = mm.handleNetworkMessage.bind(mm);
+        mm.handleNetworkMessage = function (msg) {
+            if (msg && msg.type === 'map_custom_meta' && msg.custom) {
+                pendingCustomMeta = msg.custom;
+                if (mm.currentProposal && mm.currentProposal.mapId === 'custom') {
+                    mm.currentProposal.custom = msg.custom;
+                }
+                if (!hasCustomData(msg.custom)) {
+                    fetchCustomMap(msg.custom).then(() => {
+                        if (mm.state === 'PROPOSING' && mm.currentProposal &&
+                            mm.currentProposal.mapId === 'custom') {
+                            mm.showMapProposalPopup();
+                        }
+                    }).catch(() => { /* 確定時に再取得を試みる */ });
+                }
+                return;
+            }
+            if (msg && msg.type === 'map_sync_current' && msg.mapId === 'custom' && msg.custom) {
+                pendingCustomMeta = msg.custom;
+                if (!hasCustomData(msg.custom)) {
+                    fetchCustomMap(msg.custom).then(() => { currentCustomMeta = msg.custom; originalHandle(msg); })
+                        .catch(() => {
+                            log('<span style="color:#ffaaaa;">オリジナルマップのデータを受け取れませんでした。</span>');
+                        });
+                    return;
+                }
+            }
+            originalHandle(msg);
+        };
+    }
+
+    // pos_req応答のmap_sync_currentにオリジナルマップ情報を載せるため、
+    // 送信を包んでメタ情報を付ける（world.js本体は書き換えない）。
+    function wrapCustomSyncSend() {
+        const mm = window.MultiplayerManager;
+        if (!mm || mm.__customSyncWrapped) return;
+        mm.__customSyncWrapped = true;
+        const originalSend = mm.sendData.bind(mm);
+        mm.sendData = function (data) {
+            if (data && data.type === 'map_sync_current' && data.mapId === 'custom' &&
+                !data.custom && currentCustomMeta) {
+                data = Object.assign({}, data, { custom: currentCustomMeta });
+            }
+            if (data && data.type === 'map_propose' && data.proposal &&
+                data.proposal.mapId === 'custom' && !data.proposal.custom) {
+                const meta = (window.MapManager && window.MapManager.__proposingCustomMeta) ||
+                    pendingCustomMeta || currentCustomMeta;
+                if (meta) {
+                    data = Object.assign({}, data, {
+                        proposal: Object.assign({}, data.proposal, { custom: meta })
+                    });
+                }
+            }
+            originalSend(data);
+        };
+    }
+
+    // ==========================================
+    // クリエイティブモード本体
+    // ==========================================
+    const Creative = {
+        active: false,
+        blocks: new Map(),
+        author: '',
+        authorPortrait: '',
+        authorIcon: '',
+        isGravityAuthor: false,
+        spawn: null, // {x,z,y,angle} 絶対座標
+        tool: 'empty', // empty/delete/full/slope
+        slopeDir: 'east',
+        fly: true,
+        cameraPitch: 0,
+        origin: { x: 0, y: 0, z: 0 },
+        size: [0, 0, 0],
+        compressedSize: 0,
+        ws: null,
+        roomId: null,
+        isHost: false,
+        inviteUrl: null,
+        gotRemoteState: false,
+        saveTimer: null,
+        gaugeTimer: null,
+        meshTimer: null
+    };
+    window.CreativeMode = Creative;
+
+    function creativeEntry() {
+        return window.__creativeEntry || null;
+    }
+    function isCreative() {
+        return Creative.active;
+    }
+
+    function cellKey(x, y, z) { return x + ',' + y + ',' + z; }
+
+    function setCell(x, y, z, type, dir, broadcast) {
+        // 占める範囲と重なる既存ブロックは置き換える（setBlockと同じ考え方）
+        const removeAt = (rx, ry, rz) => Creative.blocks.delete(cellKey(rx, ry, rz));
+        if (!type) {
+            if (!removeAt(x, y, z)) {
+                const below = Creative.blocks.get(cellKey(x, y - 1, z));
+                if (below && below.type === 'slope') removeAt(x, y - 1, z);
+            }
+        } else {
+            const below = Creative.blocks.get(cellKey(x, y - 1, z));
+            if (below && below.type === 'slope') removeAt(x, y - 1, z);
+            const height = type === 'slope' ? 2 : 1;
+            for (let i = 0; i < height; i++) removeAt(x, y + i, z);
+            Creative.blocks.set(cellKey(x, y, z),
+                type === 'slope' ? { type: 'slope', dir: dir || 'east' } : { type: 'full' });
+        }
+        scheduleMeshRebuild();
+        scheduleGaugeUpdate();
+        scheduleWorkSave();
+        if (broadcast) {
+            sendCreative({ type: 'creative_edit', x: x, y: y, z: z, blockType: type || null, dir: dir || null });
+        }
+    }
+
+    function rebuildCreativeMesh() {
+        const norm = normalizeBlocks(Creative.blocks, Creative.spawn);
+        const prevOrigin = Creative.origin;
+        const prevSize = Creative.size;
+        Creative.origin = norm.origin;
+        Creative.size = norm.size;
+        window.MapData_custom = { size: norm.size, blocks: norm.blocks };
+        if (window.MapGenerator) {
+            window.MapGenerator.rawMapData = window.MapData_custom;
+            window.MapGenerator._version++;
+        }
+        if (window.mapMesh && typeof scene !== 'undefined' && scene) {
+            scene.remove(window.mapMesh);
+            if (window.mapMesh.geometry) window.mapMesh.geometry.dispose();
+            const material = window.mapMesh.material;
+            if (Array.isArray(material)) material.forEach((m) => { if (m) m.dispose(); });
+            else if (material) material.dispose();
+            window.mapMesh = null;
+        }
+        if (norm.size[0] > 0 && typeof scene !== 'undefined' && scene && window.MapGenerator) {
+            window.mapMesh = window.MapGenerator.createMesh();
+            scene.add(window.mapMesh);
+        }
+        // 原点（最小座標）やサイズが変わるとワールド座標の基準がずれるため、
+        // 自分と他プレイヤーの表示位置を同じだけずらして見た目を保つ。
+        const bs = blockSize();
+        const dx = ((prevOrigin.x - norm.origin.x) - (prevSize[0] - norm.size[0]) / 2) * bs;
+        const dz = ((prevOrigin.z - norm.origin.z) - (prevSize[2] - norm.size[2]) / 2) * bs;
+        const dy = (prevOrigin.y - norm.origin.y) * (bs / 2);
+        if ((dx || dy || dz) && typeof player !== 'undefined' && player) {
+            player.position.x += dx;
+            player.position.y += dy;
+            player.position.z += dz;
+            const others = window.MultiplayerManager && window.MultiplayerManager.otherPlayers;
+            if (others) {
+                for (const id in others) {
+                    const p = others[id];
+                    if (p.mesh) { p.mesh.position.x += dx; p.mesh.position.y += dy; p.mesh.position.z += dz; }
+                    if (p.targetPos) { p.targetPos.x += dx; p.targetPos.y += dy; p.targetPos.z += dz; }
+                }
+            }
+        }
+        updateSpawnMarker();
+    }
+    function scheduleMeshRebuild() {
+        if (Creative.meshTimer) return;
+        Creative.meshTimer = setTimeout(() => {
+            Creative.meshTimer = null;
+            rebuildCreativeMesh();
+        }, 30);
+    }
+
+    function currentMapObject() {
+        return { author: Creative.author, blocks: Creative.blocks, spawn: Creative.spawn };
+    }
+    function updateGauge() {
+        const el = document.getElementById('creative-gauge-text');
+        const bar = document.getElementById('creative-gauge-bar');
+        const saveBtn = document.getElementById('creative-save-btn');
+        if (!window.pako) {
+            if (el) el.innerText = '容量: 計算中…';
+            return;
+        }
+        try {
+            Creative.compressedSize = encodeMap(currentMapObject()).length;
+        } catch (e) {
+            Creative.compressedSize = 0;
+        }
+        const over = Creative.compressedSize > QR_LIMIT;
+        if (el) {
+            el.innerText = '容量 ' + Creative.compressedSize + ' / ' + QR_LIMIT + ' バイト' +
+                (over ? '（超過中はQR保存できません）' : '');
+            el.style.color = over ? '#ff6666' : '#ffffff';
+        }
+        if (bar) {
+            bar.style.width = Math.min(100, Creative.compressedSize / QR_LIMIT * 100) + '%';
+            bar.style.background = over ? '#f44336' : '#4CAF50';
+        }
+        if (saveBtn) {
+            const canSave = !over && Creative.blocks.size > 0;
+            saveBtn.disabled = !canSave;
+            saveBtn.style.opacity = canSave ? '1' : '0.45';
+        }
+    }
+    function scheduleGaugeUpdate() {
+        if (Creative.gaugeTimer) clearTimeout(Creative.gaugeTimer);
+        Creative.gaugeTimer = setTimeout(updateGauge, 250);
+    }
+
+    function saveWorkToStorage() {
+        // 作業中データは一応localStorageへ。GRAVITYではアプリを閉じると
+        // 消える想定で、うっかり戻った時の保険として使う。
+        try {
+            if (!window.pako || Creative.blocks.size === 0) return;
+            const base64 = bytesToBase64(encodeMap(currentMapObject()));
+            if (base64.length > 400000) return;
+            localStorage.setItem(WORK_STORAGE_KEY, JSON.stringify({
+                data: base64,
+                authorPortrait: Creative.authorPortrait || '',
+                authorIcon: Creative.authorIcon || '',
+                savedAt: Date.now()
+            }));
+        } catch (e) { /* 保存できなくても作業は続く */ }
+    }
+    function scheduleWorkSave() {
+        if (Creative.saveTimer) clearTimeout(Creative.saveTimer);
+        Creative.saveTimer = setTimeout(saveWorkToStorage, 800);
+    }
+    function loadWorkFromStorage() {
+        try {
+            const text = localStorage.getItem(WORK_STORAGE_KEY);
+            if (!text) return null;
+            const saved = JSON.parse(text);
+            if (!saved || !saved.data) return null;
+            return saved;
+        } catch (e) { return null; }
+    }
+    function clearWorkStorage() {
+        try { localStorage.removeItem(WORK_STORAGE_KEY); } catch (e) { /* 無視 */ }
+    }
+
+    function applyDecodedMap(decoded, authorPortrait, authorIcon) {
+        Creative.blocks = new Map(decoded.blocks);
+        Creative.author = decoded.author || Creative.author;
+        if (authorPortrait !== undefined) Creative.authorPortrait = authorPortrait || '';
+        if (authorIcon !== undefined) Creative.authorIcon = authorIcon || '';
+        Creative.spawn = decoded.spawn
+            ? { x: decoded.spawn.x, z: decoded.spawn.z, y: decoded.spawn.y, angle: decoded.spawn.angle || 0 }
+            : null;
+        rebuildCreativeMesh();
+        updateGauge();
+        scheduleWorkSave();
+        movePlayerToSpawn();
+    }
+
+    function movePlayerToSpawn() {
+        if (typeof player === 'undefined' || !player) return;
+        const bs = blockSize();
+        if (Creative.blocks.size === 0 || !Creative.spawn) {
+            player.position.set(0, 20, 0);
+            return;
+        }
+        const norm = normalizeBlocks(Creative.blocks, Creative.spawn);
+        const px = (norm.spawn.x - norm.size[0] / 2 + 0.5) * bs;
+        const pz = (norm.spawn.z - norm.size[2] / 2 + 0.5) * bs;
+        const py = norm.spawn.y * (bs / 2) + 0.5;
+        player.position.set(px, py, pz);
+        if (window.mainContext) {
+            window.mainContext.cameraAngle = (norm.spawn.angle || 0) + Math.PI;
+            window.mainContext.currentFacingAngle = norm.spawn.angle || 0;
+        }
+        if (typeof window.setVerticalVelocity === 'function') window.setVerticalVelocity(0);
+    }
+
+    let spawnMarker = null;
+    function updateSpawnMarker() {
+        if (typeof scene === 'undefined' || !scene || typeof THREE === 'undefined') return;
+        if (spawnMarker) {
+            scene.remove(spawnMarker);
+            spawnMarker = null;
+        }
+        if (!Creative.spawn || Creative.blocks.size === 0) return;
+        const bs = blockSize();
+        const norm = normalizeBlocks(Creative.blocks, Creative.spawn);
+        const group = new THREE.Group();
+        const pole = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.12, 0.12, 3.2, 8),
+            new THREE.MeshBasicMaterial({ color: 0xffffff }));
+        pole.position.y = 1.6;
+        const flag = new THREE.Mesh(
+            new THREE.BoxGeometry(1.4, 0.9, 0.08),
+            new THREE.MeshBasicMaterial({ color: 0xffcc00 }));
+        flag.position.set(0.75, 2.7, 0);
+        group.add(pole);
+        group.add(flag);
+        group.position.set(
+            (norm.spawn.x - norm.size[0] / 2 + 0.5) * bs,
+            norm.spawn.y * (bs / 2),
+            (norm.spawn.z - norm.size[2] / 2 + 0.5) * bs);
+        group.rotation.y = norm.spawn.angle || 0;
+        scene.add(group);
+        spawnMarker = group;
+    }
+
+    function createFlat(width, depth) {
+        const w = Math.max(1, Math.floor(width) || 30);
+        const d = Math.max(1, Math.floor(depth) || 30);
+        Creative.blocks = new Map();
+        // 厚さ1ブロック = 半ブロック2段
+        for (let x = 0; x < w; x++) {
+            for (let z = 0; z < d; z++) {
+                Creative.blocks.set(cellKey(x, 0, z), { type: 'full' });
+                Creative.blocks.set(cellKey(x, 1, z), { type: 'full' });
+            }
+        }
+        Creative.spawn = { x: Math.floor(w / 2), z: Math.floor(d / 2), y: 2, angle: 0 };
+        rebuildCreativeMesh();
+        updateGauge();
+        scheduleWorkSave();
+        movePlayerToSpawn();
+        broadcastCreativeState();
+    }
+
+    // ==========================================
+    // 複数人クリエイト（Cloudflareアドレス共有）
+    // ホスト（GRAVITYで作業している最初の1人）がrole=gravityで接続して
+    // 部屋を作り、招待された人はrole=externalで入る。全員編集可。
+    // 編集は置いた人側で即時反映して共有する（ホストなし・緩い同期）。
+    // ==========================================
+    function sendCreative(data) {
+        if (Creative.ws && Creative.ws.readyState === WebSocket.OPEN) {
+            try { Creative.ws.send(JSON.stringify({ kind: 'game', data: data })); } catch (e) { /* 無視 */ }
+        }
+    }
+    function broadcastCreativeState() {
+        if (!Creative.ws || Creative.blocks.size === 0) return;
+        ensureLibs(['pako']).then((ok) => {
+            if (!ok) return;
+            try {
+                sendCreative({
+                    type: 'creative_state',
+                    data: bytesToBase64(encodeMap(currentMapObject())),
+                    authorPortrait: Creative.authorPortrait || '',
+                    authorIcon: Creative.authorIcon || ''
+                });
+            } catch (e) { /* 無視 */ }
+        });
+    }
+    function connectCreativeRoom(roomId, asHost) {
+        Creative.roomId = roomId;
+        Creative.isHost = !!asHost;
+        const info = myInfo();
+        const params = new URLSearchParams();
+        params.set('role', asHost ? 'gravity' : 'external');
+        params.set('room', roomId);
+        params.set('uid', String(info.user_id || 'creative_' + Math.random().toString(36).slice(2, 10)));
+        params.set('name', myName());
+        if (info.portrait) params.set('portrait', info.portrait);
+        if (info.icon) params.set('icon', info.icon);
+        let socket;
+        try {
+            socket = new WebSocket(LINK_WS + '?' + params.toString());
+        } catch (e) {
+            log('<span style="color:#ffaaaa;">マルチプレイに接続できませんでした。</span>');
+            return;
+        }
+        Creative.ws = socket;
+        let heartbeat = null;
+        socket.addEventListener('open', () => {
+            heartbeat = setInterval(() => {
+                if (socket.readyState === WebSocket.OPEN) {
+                    try { socket.send(JSON.stringify({ kind: 'ping' })); } catch (e) { /* 無視 */ }
+                }
+            }, 10000);
+            if (!asHost) {
+                sendCreative({ type: 'creative_state_request' });
+            }
+            if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
+        });
+        socket.addEventListener('message', (event) => {
+            let msg;
+            try { msg = JSON.parse(event.data); } catch (e) { return; }
+            if (!msg || typeof msg !== 'object') return;
+            handleCreativeLinkMessage(msg);
+        });
+        socket.addEventListener('close', () => {
+            if (heartbeat) clearInterval(heartbeat);
+            if (Creative.ws === socket) Creative.ws = null;
+        });
+        socket.addEventListener('error', () => { try { socket.close(); } catch (e) { /* 無視 */ } });
+        window.addEventListener('pagehide', () => {
+            try { socket.close(); } catch (e) { /* 無視 */ }
+        });
+    }
+    function handleCreativeLinkMessage(msg) {
+        if (msg.kind === 'welcome') {
+            (msg.roster || []).forEach((user) => addCreativeRemotePlayer(user));
+            if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
+            if (!Creative.isHost) sendCreative({ type: 'creative_state_request' });
+            return;
+        }
+        if (msg.kind === 'join') {
+            addCreativeRemotePlayer(msg.user);
+            if (msg.user) log('<span style="color:#aaffaa;">[入室] ' + escapeHtml(msg.user.name || '誰か') + ' が参加しました。</span>');
+            broadcastCreativeState();
+            if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
+            return;
+        }
+        if (msg.kind === 'leave') {
+            if (msg.user && window.MultiplayerManager) {
+                window.MultiplayerManager.removePlayer({ user_id: msg.user.uid });
+                log('<span style="color:#ffaaaa;">[退室] ' + escapeHtml(msg.user.name || '誰か') + ' が退出しました。</span>');
+            }
+            return;
+        }
+        if (msg.kind === 'closed') {
+            log('<span style="color:#ffaaaa;">部屋が閉じました。</span>');
+            return;
+        }
+        if (msg.kind !== 'game' || !msg.data || typeof msg.data.type !== 'string') return;
+        const data = msg.data;
+        if (data.type === 'creative_edit') {
+            if ([data.x, data.y, data.z].every((v) => typeof v === 'number' && isFinite(v))) {
+                setCell(data.x | 0, data.y | 0, data.z | 0,
+                    data.blockType === 'full' || data.blockType === 'slope' ? data.blockType : null,
+                    data.dir, false);
+            }
+            return;
+        }
+        if (data.type === 'creative_spawn') {
+            if (data.spawn) {
+                Creative.spawn = data.spawn;
+                updateSpawnMarker();
+                scheduleGaugeUpdate();
+                scheduleWorkSave();
+            }
+            return;
+        }
+        if (data.type === 'creative_state_request') {
+            broadcastCreativeState();
+            return;
+        }
+        if (data.type === 'creative_state') {
+            if (Creative.gotRemoteState && Creative.blocks.size > 0) return;
+            ensureLibs(['pako']).then((ok) => {
+                if (!ok) return;
+                try {
+                    const decoded = decodeMap(base64ToBytes(data.data));
+                    Creative.gotRemoteState = true;
+                    applyDecodedMap(decoded, data.authorPortrait, data.authorIcon);
+                    log('<span style="color:#e1bee7;">' + escapeHtml(decoded.author || 'だれか') +
+                        'のオリジナルマップを共同編集中です。</span>');
+                } catch (e) { /* 壊れた状態は無視 */ }
+            });
+            return;
+        }
+        // 移動・チャット等は通常のマルチプレイ処理へ流す
+        if (data.type === 'mg_spectator' || data.type.startsWith('mg_') ||
+            data.type.startsWith('item_') || data.type.startsWith('map_')) return;
+        if (typeof window.onMultiplayerMessage === 'function') {
+            window.onMultiplayerMessage({
+                type: 'aitools_game_sendmsg',
+                data: {
+                    user_id: msg.from,
+                    user_name: msg.name,
+                    msg_data: JSON.stringify(data)
+                }
+            });
+        }
+    }
+    function addCreativeRemotePlayer(user) {
+        if (!user || user.uid == null) return;
+        if (String(user.uid) === String(myInfo().user_id)) return;
+        if (window.MultiplayerManager) {
+            window.MultiplayerManager.addPlayer({
+                user_id: user.uid,
+                user_name: user.name || 'Player',
+                portrait: user.portrait || '',
+                icon: user.icon || '',
+                isExternal: user.role === 'external'
+            });
+        }
+    }
+    function startMultiCreate() {
+        if (Creative.ws) {
+            showInviteAddress();
+            return;
+        }
+        const roomId = 'creative-' + Math.random().toString(36).slice(2, 10) +
+            Date.now().toString(36);
+        connectCreativeRoom(roomId, true);
+        Creative.inviteUrl = buildCreativeInviteUrl(roomId);
+        showInviteAddress();
+    }
+    function buildCreativeInviteUrl(roomId) {
+        if (typeof window.buildInviteUrl === 'function') {
+            const base = window.buildInviteUrl(roomId);
+            if (base) return base.replace('?room=', '?creative=');
+        }
+        return 'https://namnam2727.github.io/Fall_Gra/?creative=' + encodeURIComponent(roomId);
+    }
+    function showInviteAddress() {
+        const url = Creative.inviteUrl || buildCreativeInviteUrl(Creative.roomId);
+        Creative.inviteUrl = url;
+        showCreativeDialog(
+            '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">マルチプレイ申請</div>' +
+            '<div style="font-size:13px;line-height:1.6;margin-bottom:10px;">' +
+            'このアドレスを送ると、招待された人が同じマップを一緒に作れます（全員編集できます）。</div>' +
+            '<div style="font-size:12px;word-break:break-all;background:rgba(0,0,0,0.5);' +
+            'padding:10px;border-radius:8px;margin-bottom:12px;">' + escapeHtml(url) + '</div>' +
+            '<button id="creative-invite-copy" class="creative-dialog-btn">アドレスをコピー</button>' +
+            '<button id="creative-dialog-close" class="creative-dialog-btn secondary">閉じる</button>');
+        const copyBtn = document.getElementById('creative-invite-copy');
+        if (copyBtn) copyBtn.addEventListener('click', () => {
+            copyText(url, copyBtn);
+        });
+        bindDialogClose();
+    }
+    function copyText(text, btn) {
+        const done = () => {
+            if (btn) {
+                const original = btn.innerText;
+                btn.innerText = 'コピー完了!';
+                setTimeout(() => { btn.innerText = original; }, 2000);
+            }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+        } else {
+            fallbackCopy(text, done);
+        }
+    }
+    function fallbackCopy(text, done) {
+        const textArea = document.createElement('textarea');
+        textArea.value = text;
+        textArea.style.position = 'fixed';
+        textArea.style.left = '-9999px';
+        document.body.appendChild(textArea);
+        textArea.focus();
+        textArea.select();
+        try { document.execCommand('copy'); done(); } catch (e) { /* 手で写してもらう */ }
+        document.body.removeChild(textArea);
+    }
+
+    // クリエイティブ中の送信はCloudflare直結へ。観戦（飛行）通知や
+    // ミニゲーム・アイテム系は送らない。
+    function wrapCreativeSend() {
+        const mm = window.MultiplayerManager;
+        if (!mm || mm.__creativeWrapped) return;
+        mm.__creativeWrapped = true;
+        const originalSend = mm.sendData.bind(mm);
+        mm.sendData = function (data) {
+            if (!isCreative()) {
+                originalSend(data);
+                return;
+            }
+            if (!data || typeof data.type !== 'string') return;
+            if (data.type === 'mg_spectator' || data.type.startsWith('mg_') ||
+                data.type.startsWith('item_') || data.type.startsWith('map_')) return;
+            sendCreative(data);
+        };
+        // 飛行中は通常の位置送信が止まるため、定期的に自分の位置を送る
+        setInterval(() => {
+            if (!isCreative() || !Creative.ws) return;
+            if (typeof player === 'undefined' || !player) return;
+            sendCreative({
+                type: 'move',
+                x: player.position.x, y: player.position.y, z: player.position.z,
+                qx: player.quaternion.x, qy: player.quaternion.y,
+                qz: player.quaternion.z, qw: player.quaternion.w,
+                vx: 0, vz: 0, vy: 0, air: Creative.fly,
+                gy: player.position.y, timestamp: Date.now()
+            });
+        }, 200);
+    }
+
+    // ==========================================
+    // クリエイティブUI
+    // ==========================================
+    function showCreativeDialog(html) {
+        let overlay = document.getElementById('creative-dialog');
+        if (!overlay) {
+            overlay = document.createElement('div');
+            overlay.id = 'creative-dialog';
+            overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;' +
+                'background:rgba(0,0,0,0.7);display:flex;justify-content:center;align-items:center;' +
+                'z-index:5000;pointer-events:auto;font-family:sans-serif;';
+            document.body.appendChild(overlay);
+        }
+        overlay.innerHTML = '<div style="width:90%;max-width:420px;max-height:88%;overflow-y:auto;' +
+            'background:rgba(20,20,30,0.97);border:3px solid #ffcc00;border-radius:12px;' +
+            'padding:16px;color:white;box-sizing:border-box;">' + html + '</div>';
+        overlay.style.display = 'flex';
+        overlay.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: false });
+        overlay.addEventListener('mousedown', (e) => e.stopPropagation());
+        return overlay;
+    }
+    function closeCreativeDialog() {
+        const overlay = document.getElementById('creative-dialog');
+        if (overlay) overlay.style.display = 'none';
+    }
+    function bindDialogClose() {
+        const btn = document.getElementById('creative-dialog-close');
+        if (btn) btn.addEventListener('click', closeCreativeDialog);
+    }
+
+    function toolLabel() {
+        if (Creative.tool === 'empty') return '✋';
+        if (Creative.tool === 'delete') return '🧹';
+        if (Creative.tool === 'full') return '🧱';
+        if (Creative.tool === 'slope') return SLOPE_ARROWS[Creative.slopeDir] || '◣';
+        return '✋';
+    }
+    function refreshSlotUI() {
+        const slot = document.getElementById('item-slot');
+        if (!slot) return;
+        slot.classList.add('active');
+        slot.classList.remove('cooling');
+        slot.style.pointerEvents = 'auto';
+        slot.innerHTML = '<span style="font-size:28px;">' + toolLabel() + '</span>' +
+            '<div style="position:absolute;bottom:-6px;right:-6px;font-size:15px;">' +
+            (Creative.fly ? '🪽' : '🚶') + '</div>';
+    }
+    function setFlyMode(fly) {
+        Creative.fly = !!fly;
+        window.isSpectatorMode = Creative.fly;
+        if (typeof window.toggleSpectatorUI === 'function') {
+            window.toggleSpectatorUI(Creative.fly);
+        }
+        if (!Creative.fly && typeof window.setIsJumping === 'function') {
+            window.setIsJumping(true);
+            window.setVerticalVelocity(0);
+        }
+        refreshSlotUI();
+    }
+
+    function showToolPanel() {
+        const slopeButtons = SLOPE_DIRS.map((dir) =>
+            '<button class="creative-tool-btn" data-tool="slope" data-dir="' + dir + '">' +
+            SLOPE_ARROWS[dir] + '<br><span style="font-size:11px;">坂道・' + SLOPE_LABELS[dir] + '</span></button>'
+        ).join('');
+        showCreativeDialog(
+            '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">道具を選ぶ</div>' +
+            '<div class="creative-tool-grid">' +
+            '<button class="creative-tool-btn" data-tool="empty">✋<br><span style="font-size:11px;">空（テストプレイ）</span></button>' +
+            '<button class="creative-tool-btn" data-tool="delete">🧹<br><span style="font-size:11px;">削除</span></button>' +
+            '<button class="creative-tool-btn" data-tool="full">🧱<br><span style="font-size:11px;">フルブロック</span></button>' +
+            slopeButtons +
+            '</div>' +
+            '<div style="display:flex;gap:8px;margin-top:12px;">' +
+            '<button id="creative-walk-btn" class="creative-dialog-btn" style="flex:1;">🚶 歩行</button>' +
+            '<button id="creative-fly-btn" class="creative-dialog-btn" style="flex:1;">🪽 飛行</button>' +
+            '</div>' +
+            '<button id="creative-spawn-btn" class="creative-dialog-btn" style="margin-top:8px;">🚩 現在地と向きをスポーンにする</button>' +
+            '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
+        document.querySelectorAll('.creative-tool-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                Creative.tool = btn.getAttribute('data-tool');
+                const dir = btn.getAttribute('data-dir');
+                if (dir) Creative.slopeDir = dir;
+                refreshSlotUI();
+                closeCreativeDialog();
+            });
+        });
+        const walkBtn = document.getElementById('creative-walk-btn');
+        const flyBtn = document.getElementById('creative-fly-btn');
+        if (walkBtn) walkBtn.addEventListener('click', () => { setFlyMode(false); closeCreativeDialog(); });
+        if (flyBtn) flyBtn.addEventListener('click', () => { setFlyMode(true); closeCreativeDialog(); });
+        const spawnBtn = document.getElementById('creative-spawn-btn');
+        if (spawnBtn) spawnBtn.addEventListener('click', () => {
+            setSpawnHere();
+            closeCreativeDialog();
+        });
+        bindDialogClose();
+    }
+
+    function setSpawnHere() {
+        if (typeof player === 'undefined' || !player) return;
+        const bs = blockSize();
+        const norm = normalizeBlocks(Creative.blocks, Creative.spawn);
+        const cellX = Math.floor(player.position.x / bs + norm.size[0] / 2) + norm.origin.x;
+        const cellZ = Math.floor(player.position.z / bs + norm.size[2] / 2) + norm.origin.z;
+        const yUnits = Math.round(player.position.y / (bs / 2)) + norm.origin.y;
+        const angle = window.mainContext ? window.mainContext.currentFacingAngle : 0;
+        Creative.spawn = { x: cellX, z: cellZ, y: yUnits, angle: angle };
+        updateSpawnMarker();
+        scheduleGaugeUpdate();
+        scheduleWorkSave();
+        sendCreative({ type: 'creative_spawn', spawn: Creative.spawn });
+        log('<span style="color:#ffcc00;">🚩 スポーン地点をここに決めました。</span>');
+    }
+
+    function showLoadDialog() {
+        showCreativeDialog(
+            '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">マップ読み込み</div>' +
+            '<div style="font-size:13px;margin-bottom:8px;">フラット（平らな地形）を作る</div>' +
+            '<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;">' +
+            '<label style="font-size:13px;">横 <input id="creative-flat-w" type="number" value="30" min="1" style="width:64px;padding:8px;border-radius:6px;border:1px solid #555;background:#222;color:white;font-size:16px;"></label>' +
+            '<label style="font-size:13px;">縦 <input id="creative-flat-d" type="number" value="30" min="1" style="width:64px;padding:8px;border-radius:6px;border:1px solid #555;background:#222;color:white;font-size:16px;"></label>' +
+            '<button id="creative-flat-btn" class="creative-dialog-btn" style="flex:1;">フラットを作る</button>' +
+            '</div>' +
+            '<button id="creative-load-qr-btn" class="creative-dialog-btn">📷 QR画像から読み込む</button>' +
+            '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
+        const flatBtn = document.getElementById('creative-flat-btn');
+        if (flatBtn) flatBtn.addEventListener('click', () => {
+            const w = parseInt(document.getElementById('creative-flat-w').value, 10);
+            const d = parseInt(document.getElementById('creative-flat-d').value, 10);
+            closeCreativeDialog();
+            createFlat(w, d);
+            log('<span style="color:#aaffaa;">フラットを作りました。スロットをタップして道具を選んでください。</span>');
+        });
+        const qrBtn = document.getElementById('creative-load-qr-btn');
+        if (qrBtn) qrBtn.addEventListener('click', () => {
+            closeCreativeDialog();
+            pickQrFile((decoded) => {
+                Creative.gotRemoteState = true;
+                applyDecodedMap(decoded, '', '');
+                broadcastCreativeState();
+                log('<span style="color:#e1bee7;">' + escapeHtml(decoded.author || 'だれか') +
+                    'のオリジナルマップを読み込みました。</span>');
+            });
+        });
+        bindDialogClose();
+    }
+
+    // QR保存: 全体プレビューを回転させて角度を選び、合成画像を表示する
+    function showSaveDialog() {
+        if (Creative.blocks.size === 0) {
+            alert('まだブロックがありません。先にフラットを作るかQRを読み込んでください。');
+            return;
+        }
+        if (Creative.compressedSize > QR_LIMIT) {
+            alert('容量が' + QR_LIMIT + 'バイトを超えているためQR保存できません。形をシンプルにしてください。');
+            return;
+        }
+        showCreativeDialog(
+            '<div style="font-size:16px;font-weight:bold;margin-bottom:8px;">QR保存</div>' +
+            '<div style="font-size:13px;margin-bottom:8px;">ドラッグで回転させて、スクリーンショットの角度を選んでください。</div>' +
+            '<div id="creative-save-preview" style="width:100%;height:260px;background:#87CEEB;border-radius:8px;overflow:hidden;position:relative;"></div>' +
+            '<button id="creative-save-make-btn" class="creative-dialog-btn" style="margin-top:12px;">この角度でQR画像を作る</button>' +
+            '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
+        bindDialogClose();
+
+        const container = document.getElementById('creative-save-preview');
+        const preview = createMapPreview(container, Creative.blocks);
+        Creative._savePreview = preview;
+        const makeBtn = document.getElementById('creative-save-make-btn');
+        if (makeBtn) makeBtn.addEventListener('click', () => {
+            makeQrImage(preview).catch((e) => alert(e.message || 'QR画像を作れませんでした。'));
+        });
+    }
+
+    function createMapPreview(container, blocks) {
+        const norm = normalizeBlocks(blocks, null);
+        const sceneP = new THREE.Scene();
+        sceneP.background = new THREE.Color(0x87CEEB);
+        const cameraP = new THREE.PerspectiveCamera(50, 1, 0.1, 2000);
+        const rendererP = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+        rendererP.setPixelRatio(window.devicePixelRatio || 1);
+        sceneP.add(new THREE.AmbientLight(0xffffff, 0.7));
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        dirLight.position.set(20, 40, 20);
+        sceneP.add(dirLight);
+        const backup = window.MapGenerator ? window.MapGenerator.rawMapData : null;
+        if (window.MapGenerator) {
+            window.MapGenerator.rawMapData = { size: norm.size, blocks: norm.blocks };
+            const mesh = window.MapGenerator.createMesh();
+            sceneP.add(mesh);
+            window.MapGenerator.rawMapData = backup;
+        }
+        const dom = rendererP.domElement;
+        dom.style.width = '100%';
+        dom.style.height = '100%';
+        container.appendChild(dom);
+        const preview = {
+            scene: sceneP, camera: cameraP, renderer: rendererP,
+            angle: Math.PI / 4, size: norm.size, dragging: false, lastX: 0,
+            render: function () {
+                const w = container.clientWidth || 320;
+                const h = container.clientHeight || 260;
+                cameraP.aspect = w / h;
+                cameraP.updateProjectionMatrix();
+                rendererP.setSize(w, h);
+                const bs = blockSize();
+                const maxDim = Math.max(norm.size[0], norm.size[2], 1);
+                const actual = maxDim * bs;
+                const dist = actual * 0.95;
+                const height = actual * 0.72;
+                cameraP.position.set(
+                    Math.sin(preview.angle) * dist, height,
+                    Math.cos(preview.angle) * dist);
+                cameraP.lookAt(0, norm.size[1] * bs / 4, 0);
+                rendererP.render(sceneP, cameraP);
+            }
+        };
+        const onStart = (x) => { preview.dragging = true; preview.lastX = x; };
+        const onMove = (x) => {
+            if (!preview.dragging) return;
+            preview.angle -= (x - preview.lastX) * 0.01;
+            preview.lastX = x;
+            preview.render();
+        };
+        const onEnd = () => { preview.dragging = false; };
+        dom.addEventListener('mousedown', (e) => { e.stopPropagation(); onStart(e.clientX); });
+        dom.addEventListener('touchstart', (e) => {
+            e.stopPropagation();
+            onStart(e.touches[0].clientX);
+        }, { passive: false });
+        dom.addEventListener('touchmove', (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onMove(e.touches[0].clientX);
+        }, { passive: false });
+        dom.addEventListener('touchend', onEnd);
+        preview.dispose = function () {
+            document.removeEventListener('mousemove', preview._onMove);
+            document.removeEventListener('mouseup', onEnd);
+            if (rendererP.forceContextLoss) rendererP.forceContextLoss();
+            rendererP.dispose();
+        };
+        preview._onMove = (e) => onMove(e.clientX);
+        document.addEventListener('mousemove', preview._onMove);
+        document.addEventListener('mouseup', onEnd);
+        setTimeout(() => preview.render(), 10);
+        return preview;
+    }
+
+    function makeQrImage(preview) {
+        return ensureLibs(['pako', 'QRCode']).then((ok) => {
+            if (!ok) throw new Error('QR生成の準備ができていません。通信環境を確認してください。');
+            const data = encodeMap(currentMapObject());
+            if (data.length > QR_LIMIT) {
+                throw new Error('容量が' + QR_LIMIT + 'バイトを超えているためQR保存できません。');
+            }
+            const qrCanvas = document.createElement('canvas');
+            return window.QRCode.toCanvas(qrCanvas,
+                [{ data: data, mode: 'byte' }],
+                { errorCorrectionLevel: 'L', margin: 4, width: 800 })
+                .then(() => composeQrImage(qrCanvas, preview));
+        });
+    }
+    function composeQrImage(qrCanvas, preview) {
+        // お絵描きバトルと同じ1560×880合成: 左QR、右スクリーンショット、上にアイコンと名前
+        const canvas = document.createElement('canvas');
+        canvas.width = 1560;
+        canvas.height = 880;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(qrCanvas, 40, 40);
+        ctx.fillStyle = '#000000';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = 'bold 40px sans-serif';
+        ctx.fillText('オリジナルマップ', 440, 80);
+
+        if (preview) {
+            preview.render();
+            const shot = preview.renderer.domElement;
+            // 右枠 880〜1520 × 160〜800 に、縦横比を崩さず中央切り取りで収める
+            const side = Math.min(shot.width, shot.height);
+            ctx.drawImage(shot,
+                (shot.width - side) / 2, (shot.height - side) / 2, side, side,
+                880, 160, 640, 640);
+            if (typeof preview.dispose === 'function') preview.dispose();
+        }
+
+        const author = Creative.author || myName();
+        const finish = (iconImg) => {
+            ctx.font = 'bold 36px sans-serif';
+            const nameWidth = ctx.measureText(author).width;
+            let totalWidth = nameWidth + (iconImg ? 64 : 0);
+            let startX = 1200 - totalWidth / 2;
+            if (iconImg) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(startX + 24, 80, 24, 0, Math.PI * 2);
+                ctx.closePath();
+                ctx.clip();
+                ctx.drawImage(iconImg, startX, 56, 48, 48);
+                ctx.restore();
+                ctx.textAlign = 'left';
+                ctx.fillStyle = '#333333';
+                ctx.fillText(author, startX + 64, 80);
+            } else if (Creative.authorIcon) {
+                ctx.textAlign = 'center';
+                ctx.fillStyle = '#333333';
+                ctx.fillText(Creative.authorIcon + ' ' + author, 1200, 80);
+            } else {
+                ctx.textAlign = 'center';
+                ctx.fillStyle = '#333333';
+                ctx.fillText(author, 1200, 80);
+            }
+            const url = canvas.toDataURL('image/png');
+            showCreativeDialog(
+                '<div style="font-size:16px;font-weight:bold;margin-bottom:8px;">QR画像ができました</div>' +
+                '<img src="' + url + '" style="width:100%;border-radius:8px;background:white;">' +
+                '<div style="font-size:13px;line-height:1.6;margin:10px 0;">' +
+                '画像を長押しして「写真に追加」で保存してください。' +
+                'この画像を読み込むとマップを復元できます。</div>' +
+                '<button id="creative-dialog-close" class="creative-dialog-btn">閉じる</button>');
+            bindDialogClose();
+        };
+        if (Creative.authorPortrait) {
+            const img = new Image();
+            img.crossOrigin = 'Anonymous';
+            img.onload = () => finish(img);
+            img.onerror = () => finish(null);
+            img.src = Creative.authorPortrait;
+        } else {
+            finish(null);
+        }
+    }
+
+    function setupCreativeUI() {
+        if (document.getElementById('creative-ui')) return;
+        const style = document.createElement('style');
+        style.innerHTML =
+            '.creative-dialog-btn{width:100%;padding:12px;background:#4CAF50;color:white;' +
+            'font-size:15px;font-weight:bold;border:none;border-radius:8px;cursor:pointer;' +
+            'box-shadow:0 4px 10px rgba(0,0,0,0.4);}' +
+            '.creative-dialog-btn.secondary{background:#444;}' +
+            '.creative-dialog-btn:disabled{opacity:0.45;}' +
+            '.creative-tool-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}' +
+            '.creative-tool-btn{padding:12px 4px;background:#2a2a35;color:white;font-size:24px;' +
+            'border:2px solid #555;border-radius:10px;cursor:pointer;}' +
+            '.creative-tool-btn:active{background:#4a4020;border-color:#ffcc00;}' +
+            'body.creative-mode #minigame-btn,body.creative-mode #map-change-btn{display:none !important;}';
+        document.head.appendChild(style);
+        document.body.classList.add('creative-mode');
+
+        const uiLayer = document.getElementById('ui-layer') || document.body;
+        const topExclusion = window.innerHeight >= 812 ? 98 : 74;
+
+        const panel = document.createElement('div');
+        panel.id = 'creative-ui';
+        panel.style.cssText = 'position:absolute;left:10px;top:' + (topExclusion + 15) + 'px;' +
+            'z-index:200;pointer-events:auto;font-family:sans-serif;display:flex;' +
+            'flex-direction:column;gap:6px;max-width:62vw;';
+        panel.innerHTML =
+            '<div style="background:rgba(20,20,30,0.85);border:2px solid #ffcc00;border-radius:10px;padding:8px 10px;color:white;">' +
+            '<div style="font-weight:bold;font-size:14px;">🛠 クリエイティブ</div>' +
+            '<div id="creative-gauge-text" style="font-size:12px;margin-top:4px;">容量 0 / ' + QR_LIMIT + ' バイト</div>' +
+            '<div style="height:8px;background:rgba(255,255,255,0.2);border-radius:4px;margin-top:4px;overflow:hidden;">' +
+            '<div id="creative-gauge-bar" style="height:100%;width:0%;background:#4CAF50;"></div></div></div>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+            '<button id="creative-load-btn" class="creative-menu-btn">📂 読み込み</button>' +
+            '<button id="creative-save-btn" class="creative-menu-btn">💾 QR保存</button>' +
+            '<button id="creative-multi-btn" class="creative-menu-btn">👥 マルチプレイ申請</button>' +
+            '<button id="creative-title-btn" class="creative-menu-btn">🏠 タイトルへ</button>' +
+            '</div>';
+        const menuStyle = document.createElement('style');
+        menuStyle.innerHTML = '.creative-menu-btn{padding:8px 10px;background:rgba(40,40,60,0.9);' +
+            'border:2px solid rgba(255,204,0,0.9);border-radius:8px;color:white;font-weight:bold;' +
+            'font-size:13px;cursor:pointer;font-family:sans-serif;}' +
+            '.creative-menu-btn:disabled{opacity:0.45;}';
+        document.head.appendChild(menuStyle);
+        uiLayer.appendChild(panel);
+        panel.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: false });
+        panel.addEventListener('mousedown', (e) => e.stopPropagation());
+
+        document.getElementById('creative-load-btn').addEventListener('click', showLoadDialog);
+        document.getElementById('creative-save-btn').addEventListener('click', showSaveDialog);
+        document.getElementById('creative-multi-btn').addEventListener('click', startMultiCreate);
+        document.getElementById('creative-title-btn').addEventListener('click', () => {
+            saveWorkToStorage();
+            location.reload();
+        });
+
+        // カメラ角度ボタン⇧⇩（右上。ミニゲームボタンが無い分を使う）
+        const camPanel = document.createElement('div');
+        camPanel.id = 'creative-camera-ui';
+        camPanel.style.cssText = 'position:absolute;right:10px;top:' + (topExclusion + 15) + 'px;' +
+            'z-index:200;pointer-events:auto;display:flex;flex-direction:column;gap:6px;';
+        camPanel.innerHTML =
+            '<button id="creative-cam-up" class="creative-menu-btn" style="font-size:18px;padding:8px 14px;">⇧</button>' +
+            '<button id="creative-cam-down" class="creative-menu-btn" style="font-size:18px;padding:8px 14px;">⇩</button>';
+        uiLayer.appendChild(camPanel);
+        camPanel.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: false });
+        camPanel.addEventListener('mousedown', (e) => e.stopPropagation());
+        const bindPitch = (id, delta) => {
+            const btn = document.getElementById(id);
+            let timer = null;
+            const step = () => {
+                Creative.cameraPitch = Math.max(-0.7, Math.min(0.7, Creative.cameraPitch + delta));
+            };
+            const start = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                step();
+                timer = setInterval(step, 80);
+            };
+            const end = () => { if (timer) clearInterval(timer); timer = null; };
+            btn.addEventListener('touchstart', start, { passive: false });
+            btn.addEventListener('mousedown', start);
+            btn.addEventListener('touchend', end);
+            btn.addEventListener('mouseup', end);
+            btn.addEventListener('mouseleave', end);
+        };
+        bindPitch('creative-cam-up', 0.08);   // 少し上を見る（床の下に置ける）
+        bindPitch('creative-cam-down', -0.08);
+
+        // スロットタップで選択パネル（アイテム使用より先に拾う）
+        const slot = document.getElementById('item-slot');
+        if (slot && !slot.__creativeBound) {
+            slot.__creativeBound = true;
+            const openPanel = (e) => {
+                if (!isCreative()) return;
+                e.preventDefault();
+                e.stopPropagation();
+                showToolPanel();
+            };
+            slot.addEventListener('touchstart', openPanel, { capture: true, passive: false });
+            slot.addEventListener('mousedown', openPanel, { capture: true });
+        }
+        refreshSlotUI();
+    }
+
+    // カメラ角度: 通常カメラの後に上下の見上げ・見下ろしを足す
+    function wrapCameraPitch() {
+        if (window.__creativeCameraWrapped) return;
+        if (typeof window.updateCamera !== 'function') return;
+        window.__creativeCameraWrapped = true;
+        const original = window.updateCamera;
+        window.updateCamera = function (instant, delta, ctx) {
+            original(instant, delta, ctx);
+            if (!isCreative() || !Creative.cameraPitch) return;
+            const context = ctx || window.mainContext;
+            if (!context || !context.camera || !context.player) return;
+            const cam = context.camera;
+            const target = context.player.position.clone();
+            target.y += 1.0;
+            const dist = cam.position.distanceTo(target);
+            cam.position.y -= Math.sin(Creative.cameraPitch) * dist * 0.55;
+            target.y += Math.sin(Creative.cameraPitch) * dist * 0.55;
+            cam.lookAt(target);
+        };
+    }
+
+    // 面タップでブロック適用。ドラッグ（ジョイスティック）と区別する。
+    function setupFaceTap() {
+        if (window.__creativeFaceTapBound) return;
+        window.__creativeFaceTapBound = true;
+        let startInfo = null;
+        const isUiTarget = (target) => {
+            return !!(target && typeof target.closest === 'function' &&
+                target.closest('#creative-ui,#creative-camera-ui,#creative-dialog,' +
+                    '#item-slot,#jump-btn,#bottomUIContainer,#member-window,#map-window'));
+        };
+        const onDown = (x, y, target, id) => {
+            if (!isCreative() || Creative.tool === 'empty') return;
+            if (isUiTarget(target)) return;
+            startInfo = { x: x, y: y, id: id, time: Date.now() };
+        };
+        const onUp = (x, y, id) => {
+            if (!startInfo || startInfo.id !== id) return;
+            const dx = x - startInfo.x;
+            const dy = y - startInfo.y;
+            const dt = Date.now() - startInfo.time;
+            startInfo = null;
+            if (Math.hypot(dx, dy) > 12 || dt > 500) return;
+            applyFaceTap(x, y);
+        };
+        document.addEventListener('touchstart', (e) => {
+            const t = e.changedTouches[0];
+            if (t) onDown(t.clientX, t.clientY, e.target, t.identifier);
+        }, { passive: true });
+        document.addEventListener('touchend', (e) => {
+            const t = e.changedTouches[0];
+            if (t) onUp(t.clientX, t.clientY, t.identifier);
+        }, { passive: true });
+        document.addEventListener('mousedown', (e) => onDown(e.clientX, e.clientY, e.target, 'mouse'));
+        document.addEventListener('mouseup', (e) => onUp(e.clientX, e.clientY, 'mouse'));
+    }
+
+    function applyFaceTap(clientX, clientY) {
+        if (!window.mapMesh || typeof camera === 'undefined' || !camera) return;
+        if (typeof THREE === 'undefined') return;
+        const ndc = new THREE.Vector2(
+            (clientX / window.innerWidth) * 2 - 1,
+            -(clientY / window.innerHeight) * 2 + 1);
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera(ndc, camera);
+        const hits = raycaster.intersectObject(window.mapMesh, false);
+        if (!hits.length) return;
+        const hit = hits[0];
+        if (!hit.face) return;
+        const normal = hit.face.normal.clone()
+            .applyMatrix3(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld))
+            .normalize();
+        const bs = blockSize();
+        const norm = normalizeBlocks(Creative.blocks, Creative.spawn);
+        // ワールド座標 → 絶対セル座標
+        const toCell = (point) => ({
+            x: Math.floor(point.x / bs + norm.size[0] / 2) + norm.origin.x,
+            z: Math.floor(point.z / bs + norm.size[2] / 2) + norm.origin.z,
+            y: Math.floor(point.y / (bs / 2)) + norm.origin.y
+        });
+        if (Creative.tool === 'delete') {
+            const inside = hit.point.clone().addScaledVector(normal, -0.05);
+            const cell = toCell(inside);
+            setCell(cell.x, cell.y, cell.z, null, null, true);
+            return;
+        }
+        if (Creative.tool === 'full' || Creative.tool === 'slope') {
+            const outside = hit.point.clone().addScaledVector(normal, 0.05);
+            const cell = toCell(outside);
+            // 坂道は高さ2単位。上面に置く時は底面がそのまま接続する。
+            setCell(cell.x, cell.y, cell.z, Creative.tool,
+                Creative.tool === 'slope' ? Creative.slopeDir : null, true);
+        }
+    }
+
+    function askContinueWork(saved) {
+        showCreativeDialog(
+            '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">クリエイティブモード</div>' +
+            '<div style="font-size:14px;line-height:1.6;margin-bottom:12px;">' +
+            '前回の作業データが残っています。続きから作りますか？</div>' +
+            '<button id="creative-continue-btn" class="creative-dialog-btn">前回の続きから作る</button>' +
+            '<button id="creative-new-btn" class="creative-dialog-btn secondary" style="margin-top:8px;">新しく作る</button>');
+        document.getElementById('creative-continue-btn').addEventListener('click', () => {
+            closeCreativeDialog();
+            ensureLibs(['pako']).then((ok) => {
+                if (!ok) {
+                    alert('データの読み込み準備ができていません。');
+                    return;
+                }
+                try {
+                    const decoded = decodeMap(base64ToBytes(saved.data));
+                    applyDecodedMap(decoded, saved.authorPortrait, saved.authorIcon);
+                    log('<span style="color:#aaffaa;">前回の続きから再開しました。</span>');
+                } catch (e) {
+                    alert('前回のデータを読み込めませんでした。');
+                }
+            });
+        });
+        document.getElementById('creative-new-btn').addEventListener('click', () => {
+            clearWorkStorage();
+            closeCreativeDialog();
+            showLoadDialog();
+        });
+    }
+
+    window.initCreativeMode = function () {
+        setupCustomMapProposal();
+        wrapCustomSyncSend();
+        const entry = creativeEntry();
+        if (!entry) return;
+        if (Creative.active) return;
+        Creative.active = true;
+
+        const info = myInfo();
+        if (entry.mode === 'guest') {
+            // 招待された側。作成者情報は状態同期で受け取る。
+            Creative.author = '';
+            Creative.isGravityAuthor = false;
+        } else {
+            Creative.author = myName();
+            Creative.authorPortrait = info.portrait || '';
+            Creative.authorIcon = info.icon || '';
+            Creative.isGravityAuthor = !!entry.isGravityUser;
+        }
+
+        // ミニゲーム・アイテムはクリエイティブでは使わない
+        if (window.ItemSystem) {
+            window.ItemSystem.enabled = false;
+            if (typeof window.ItemSystem.clearAllItems === 'function') {
+                window.ItemSystem.clearAllItems();
+            }
+        }
+        if (window.MapManager) {
+            window.MapManager.currentMapId = 'custom';
+        }
+
+        setupCreativeUI();
+        wrapCameraPitch();
+        setupFaceTap();
+        wrapCreativeSend();
+        setFlyMode(true);
+        ensureLibs(['pako']).then(() => updateGauge());
+
+        // 最初は何もブロックがなく何も置けない状態から始める
+        Creative.blocks = new Map();
+        Creative.spawn = null;
+        rebuildCreativeMesh();
+        movePlayerToSpawn();
+        updateGauge();
+
+        if (entry.mode === 'guest' && entry.roomId) {
+            connectCreativeRoom(entry.roomId, false);
+            log('<span style="color:#e1bee7;">共同クリエイトの部屋に入りました。マップを受け取っています…</span>');
+        } else {
+            const saved = loadWorkFromStorage();
+            if (saved) {
+                askContinueWork(saved);
+            } else {
+                showLoadDialog();
+            }
+            log('<span style="color:#ffcc00;">🛠 クリエイティブモードです。読み込みからフラットかQRを選んでください。</span>');
+        }
+    };
+})();
