@@ -916,7 +916,7 @@
         updateGauge();
         scheduleWorkSave();
         movePlayerToSpawn();
-        broadcastCreativeState();
+        broadcastCreativeState(true);
     }
 
     // ==========================================
@@ -930,13 +930,14 @@
             try { Creative.ws.send(JSON.stringify({ kind: 'game', data: data })); } catch (e) { /* 無視 */ }
         }
     }
-    function broadcastCreativeState() {
+    function broadcastCreativeState(force) {
         if (!Creative.ws || Creative.blocks.size === 0) return;
         ensureLibs(['pako']).then((ok) => {
             if (!ok) return;
             try {
                 sendCreative({
                     type: 'creative_state',
+                    force: !!force,
                     data: bytesToBase64(encodeMap(currentMapObject())),
                     authorPortrait: Creative.authorPortrait || '',
                     authorIcon: Creative.authorIcon || ''
@@ -1039,7 +1040,7 @@
             return;
         }
         if (data.type === 'creative_state') {
-            if (Creative.gotRemoteState && Creative.blocks.size > 0) return;
+            if (!data.force && Creative.gotRemoteState && Creative.blocks.size > 0) return;
             ensureLibs(['pako']).then((ok) => {
                 if (!ok) return;
                 try {
@@ -1313,7 +1314,7 @@
             pickQrFile((decoded) => {
                 Creative.gotRemoteState = true;
                 applyDecodedMap(decoded, '', '');
-                broadcastCreativeState();
+                broadcastCreativeState(true);
                 log('<span style="color:#e1bee7;">' + escapeHtml(decoded.author || 'だれか') +
                     'のオリジナルマップを読み込みました。</span>');
             });
