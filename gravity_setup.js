@@ -201,7 +201,142 @@ window.buildInviteUrl = function (roomId) {
     return base + '?room=' + encodeURIComponent(id);
 };
 
+// =========================================
+// 起動UIの自動生成
+// index.htmlは最軽量版(SDKとこのファイルの読み込みだけ)で、
+// 起動UI(CSS+DOM)はここで生成する。今後index.htmlの載せ替えは不要。
+// 古いindex.html(DOMあり)で開かれた場合も、必要な要素が揃っていれば
+// そのまま使い、不足があれば中身を生成し直す(二重生成しない)。
+// =========================================
+function ensureStartupUI() {
+    if (!document.getElementById('startup-ui-style')) {
+        const st = document.createElement('style');
+        st.id = 'startup-ui-style';
+        st.textContent = `
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #87CEEB; touch-action: none; user-select: none; -webkit-user-select: none; }
+        canvas { display: block; width: 100%; height: 100%; }
+        #startup-ui {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: url('https://namnam2727.github.io/Fall_Gra/title.PNG') center/cover no-repeat;
+            z-index: 10000;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            color: white; font-family: sans-serif;
+        }
+        .screen { display: none; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 100%; }
+        .screen.active { display: flex; }
+        .loading-panel {
+            background: rgba(0, 0, 0, 0.7); border: 1px solid #555; border-radius: 12px;
+            padding: 30px 40px; display: flex; flex-direction: column; align-items: center;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+        }
+        .title-logo { font-size: 36px; font-weight: bold; margin-bottom: 10px; text-shadow: 0 4px 10px rgba(0,255,255,0.5); color: #fff; text-align: center; }
+        .sys-msg { margin-top: 10px; font-size: 14px; color: #ffaa00; height: 20px; text-align: center; }
+        .room-panel { background: rgba(0,0,0,0.85); border: 1px solid #555; border-radius: 10px; padding: 20px; width: 90%; max-width: 400px; max-height: 90%; display: flex; flex-direction: column; position: relative; pointer-events: auto; overflow-y: auto; -webkit-overflow-scrolling: touch; box-sizing: border-box; }
+        .room-header { font-size: 20px; font-weight: bold; margin-bottom: 15px; text-align: center; border-bottom: 1px solid #444; padding-bottom: 10px;}
+        .join-id-group { margin-bottom: 15px; display: flex; gap: 8px; }
+        .join-id-group input { flex: 1; min-width: 0; padding: 10px; border-radius: 6px; border: 1px solid #555; background: #222; color: white; font-size: 14px; outline: none; }
+        .join-id-group button { background: #4CAF50; color: white; border: none; padding: 10px 15px; border-radius: 6px; font-weight: bold; cursor: pointer; transition: 0.2s; white-space: nowrap; }
+        .join-id-group button:active { transform: scale(0.95); }
+        .create-btn-container { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 20px; width: 100%; }
+        .btn-create { background-color: #e94560; color: white; border: none; border-radius: 8px; padding: 10px 0; font-size: 14px; font-weight: bold; cursor: pointer; flex: 1; transition: background-color 0.2s; }
+        .btn-create:active { background-color: #c8304a; transform: scale(0.95); }
+        .btn-create.private { background-color: #0f3460; border: 1px solid #00ffff; }
+        .room-list-container { flex: 1; overflow-y: auto; background: rgba(0,0,0,0.5); border-radius: 6px; padding: 10px; min-height: 80px; margin-bottom: 15px; }
+        .room-item { background: #2a2a35; border: 1px solid #444; border-radius: 6px; padding: 10px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+        .room-info { display: flex; flex-direction: column; gap: 4px; }
+        .room-id { font-weight: bold; font-size: 14px; }
+        .room-players { font-size: 12px; color: #aaa; }
+        .btn-join { background: #4CAF50; color: white; border: none; padding: 8px 15px; border-radius: 4px; font-weight: bold; cursor: pointer; }
+        .btn-join:active { background: #388E3C; transform: scale(0.95); }
+        .empty-text { text-align: center; color: #777; font-size: 14px; padding: 20px 0; }
+        .btn-secondary { background: transparent; color: #aaa; border: 1px solid #555; padding: 10px 20px; border-radius: 20px; cursor: pointer; align-self: center; font-size: 14px; transition: 0.2s; width: 100%; font-weight: bold; flex-shrink: 0; }
+        .btn-secondary:hover { background: rgba(255,255,255,0.1); color: white; }
+        .profile-panel { background: rgba(0,0,0,0.85); border: 1px solid #555; border-radius: 10px; padding: 20px; width: 90%; max-width: 400px; display: flex; flex-direction: column; position: relative; pointer-events: auto; box-sizing: border-box; }
+        .profile-label { font-size: 14px; color: #aaa; margin-bottom: 6px; }
+        #input-profile-name { padding: 12px; border-radius: 6px; border: 1px solid #555; background: #222; color: white; font-size: 16px; outline: none; margin-bottom: 16px; }
+        .profile-icons { display: flex; gap: 10px; justify-content: space-between; margin-bottom: 16px; }
+        .profile-icon-btn { flex: 1; background: #2a2a35; border: 2px solid #555; border-radius: 10px; padding: 10px 0 6px; cursor: pointer; color: #ccc; font-size: 12px; }
+        .profile-icon-btn .profile-icon-emoji { display: block; font-size: 34px; line-height: 1.2; }
+        .profile-icon-btn.selected { border-color: #ffcc00; background: #4a4020; color: white; }
+        #btn-profile-start { background: #4CAF50; color: white; border: none; padding: 14px; border-radius: 8px; font-size: 16px; font-weight: bold; cursor: pointer; }
+        #btn-profile-start:active { transform: scale(0.97); }
+        #profile-msg { margin-top: 10px; font-size: 13px; color: #ffaa00; min-height: 18px; text-align: center; }
+`;
+        (document.head || document.documentElement).appendChild(st);
+    }
+    const requiredIds = [
+        'screen-loading', 'loading-msg', 'screen-profile', 'input-profile-name',
+        'profile-icons', 'btn-profile-start', 'profile-msg', 'screen-room',
+        'gravity-join-group', 'input-room-id', 'btn-join-by-id',
+        'external-join-label', 'input-external-name', 'input-join-code',
+        'btn-join-external', 'create-btn-container', 'btn-create-public',
+        'btn-create-private', 'room-list-header', 'btn-refresh', 'room-list',
+        'btn-local-play', 'btn-creative-mode'
+    ];
+    let startupUI = document.getElementById('startup-ui');
+    const complete = startupUI && requiredIds.every(id => document.getElementById(id));
+    if (complete) return;
+    if (!startupUI) {
+        startupUI = document.createElement('div');
+        startupUI.id = 'startup-ui';
+        document.body.appendChild(startupUI);
+    }
+    startupUI.innerHTML = `
+    <div id="screen-loading" class="screen active">
+        <div class="loading-panel">
+            <div class="title-logo">Loading...</div>
+            <div class="sys-msg" id="loading-msg">通信環境を確認しています...</div>
+        </div>
+    </div>
+    <div id="screen-profile" class="screen">
+        <div class="profile-panel">
+            <div class="room-header">名前とアイコンを決めよう</div>
+            <div class="profile-label">ユーザー名（12文字まで）</div>
+            <input type="text" id="input-profile-name" placeholder="名前を入力" maxlength="12" autocomplete="off">
+            <div class="profile-label">アイコン</div>
+            <div class="profile-icons" id="profile-icons">
+                <button type="button" class="profile-icon-btn" data-icon="🐸"><span class="profile-icon-emoji">🐸</span>かえる</button>
+                <button type="button" class="profile-icon-btn" data-icon="🐱"><span class="profile-icon-emoji">🐱</span>ねこ</button>
+                <button type="button" class="profile-icon-btn" data-icon="🐶"><span class="profile-icon-emoji">🐶</span>いぬ</button>
+                <button type="button" class="profile-icon-btn" data-icon="🐰"><span class="profile-icon-emoji">🐰</span>うさぎ</button>
+            </div>
+            <button id="btn-profile-start">はじめる</button>
+            <div id="profile-msg"></div>
+        </div>
+    </div>
+    <div id="screen-room" class="screen">
+        <div class="room-panel">
+            <div class="room-header">マルチプレイ ロビー</div>
+            <div class="join-id-group" id="gravity-join-group">
+                <input type="text" id="input-room-id" placeholder="4桁コードを入力">
+                <button id="btn-join-by-id">コードで入室</button>
+            </div>
+            <div id="external-join-label" style="font-size:14px; margin-bottom:5px; color:#aaa;">入室コードで参加（アプリ外の人向け）</div>
+            <div class="join-id-group">
+                <input type="text" id="input-external-name" placeholder="名前" maxlength="12" style="flex:0.8;">
+                <input type="text" id="input-join-code" placeholder="4桁コード" maxlength="20" style="text-transform:uppercase;">
+                <button id="btn-join-external">参加</button>
+            </div>
+            <div class="create-btn-container" id="create-btn-container">
+                <button id="btn-create-public" class="btn-create">公開<br>ルーム作成</button>
+                <button id="btn-create-private" class="btn-create private">非公開<br>ルーム作成</button>
+            </div>
+            <div id="room-list-header" style="font-size:14px; margin-bottom:5px; color:#aaa; display:flex; justify-content:space-between; align-items:center;">
+                公開ルーム一覧
+                <button id="btn-refresh" style="background:none; border:1px solid #555; color:#ccc; border-radius:4px; padding:2px 8px; cursor:pointer; font-size:12px;">更新</button>
+            </div>
+            <div class="room-list-container" id="room-list">
+                <div class="empty-text">公開されている部屋がありません。</div>
+            </div>
+            <button id="btn-local-play" class="btn-secondary">ローカルでプレイ (1人用)</button>
+            <button id="btn-creative-mode" class="btn-secondary" style="margin-top:10px; border-color:#ffcc00; color:#ffcc00;">🛠 クリエイティブモード（マップメイク）</button>
+        </div>
+    </div>
+`;
+}
+
 async function initGravitySetup() {
+    ensureStartupUI();
 
     // ★変更: isHost（ルーム作成者かどうか）のフラグを追加
     const State = { isLocalMode: false, userInfo: null, currentRoomId: null, roomUsers: [], isHost: false, isExternal: false, joinCode: null, profile: null, isOutside: false, isCreative: false };
@@ -444,7 +579,30 @@ async function initGravitySetup() {
         };
         prepareGameRun('creative_local', [State.userInfo]);
     }
-    const btnCreativeMode = document.getElementById('btn-creative-mode');
+    // GRAVITY側に載っているindex.htmlが古いコピーだとボタンが無いため、
+    // 無ければJSで生成してローカルプレイボタンの直後へ挿入する。
+    // あわせてロビーパネルをスクロール可能にし、2ボタンが画面外へ
+    // はみ出さないようルーム一覧の最小高さを抑える。
+    if (!document.getElementById('creative-lobby-style')) {
+        const st = document.createElement('style');
+        st.id = 'creative-lobby-style';
+        st.textContent = '.room-panel{overflow-y:auto;-webkit-overflow-scrolling:touch}'
+            + '.room-list-container{min-height:80px}'
+            + '#btn-local-play,#btn-creative-mode{flex-shrink:0}';
+        document.head.appendChild(st);
+    }
+    let btnCreativeMode = document.getElementById('btn-creative-mode');
+    if (!btnCreativeMode && btnLocalPlay && btnLocalPlay.parentNode) {
+        btnCreativeMode = document.createElement('button');
+        btnCreativeMode.id = 'btn-creative-mode';
+        btnCreativeMode.className = 'btn-secondary';
+        btnCreativeMode.style.cssText = 'margin-top:10px;border-color:#ffcc00;color:#ffcc00;'
+            + 'background:transparent;border:1px solid #ffcc00;padding:10px 20px;'
+            + 'border-radius:20px;cursor:pointer;align-self:center;font-size:14px;'
+            + 'width:100%;font-weight:bold;flex-shrink:0';
+        btnCreativeMode.textContent = '🛠 クリエイティブモード（マップメイク）';
+        btnLocalPlay.parentNode.insertBefore(btnCreativeMode, btnLocalPlay.nextSibling);
+    }
     if (btnCreativeMode) btnCreativeMode.addEventListener('click', () => {
         if (State.isOutside && !State.profile) {
             pendingAfterProfile = () => enterCreativeMode();
