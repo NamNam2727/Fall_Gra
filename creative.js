@@ -533,6 +533,18 @@
             });
         }
 
+        // オリジナルマップから別のオリジナルマップへの申請は、既存処理の
+        // 「今いるマップと同じIDは申請できない」判定に当たる。申請中だけ
+        // 現在マップIDを仮の値にして通し、キャンセルされたら戻す。
+        const originalCancel = mm.cancelProposal.bind(mm);
+        mm.cancelProposal = function (reason) {
+            originalCancel(reason);
+            if (mm.__customPrevMapId) {
+                mm.currentMapId = mm.__customPrevMapId;
+                mm.__customPrevMapId = null;
+            }
+        };
+
         const originalPropose = mm.proposeMapChange.bind(mm);
         mm.proposeMapChange = function () {
             const mapData = window.MapList && window.MapList[mm.listIndex];
@@ -543,10 +555,19 @@
                     return;
                 }
                 mm.__proposingCustomMeta = pendingCustomMeta || currentCustomMeta;
+                if (mm.currentMapId === 'custom' && currentCustomMeta &&
+                    mm.__proposingCustomMeta.hash !== currentCustomMeta.hash) {
+                    mm.__customPrevMapId = 'custom';
+                    mm.currentMapId = 'custom_prev';
+                }
             } else {
                 mm.__proposingCustomMeta = null;
             }
             originalPropose();
+            if (!mm.currentProposal && mm.__customPrevMapId) {
+                mm.currentMapId = mm.__customPrevMapId;
+                mm.__customPrevMapId = null;
+            }
             if (mm.currentProposal && mm.__proposingCustomMeta) {
                 mm.currentProposal.custom = mm.__proposingCustomMeta;
                 // 申請メッセージは既に送られているため、メタ情報だけ追送する。
@@ -569,11 +590,25 @@
         mm.receiveProposal = function (proposal) {
             if (proposal && proposal.mapId === 'custom') {
                 const meta = proposal.custom || pendingCustomMeta;
+                const receive = () => {
+                    if (mm.currentMapId === 'custom' && meta && currentCustomMeta &&
+                        meta.hash !== currentCustomMeta.hash) {
+                        mm.__customPrevMapId = 'custom';
+                        mm.currentMapId = 'custom_prev';
+                    }
+                    originalReceive(proposal);
+                    if (!mm.currentProposal && mm.__customPrevMapId) {
+                        mm.currentMapId = mm.__customPrevMapId;
+                        mm.__customPrevMapId = null;
+                    }
+                };
                 if (meta && !hasCustomData(meta)) {
-                    fetchCustomMap(meta).then(() => originalReceive(proposal))
-                        .catch(() => originalReceive(proposal)); // 投票は進め、確定時に再取得する
+                    fetchCustomMap(meta).then(receive)
+                        .catch(receive); // 投票は進め、確定時に再取得する
                     return;
                 }
+                receive();
+                return;
             }
             originalReceive(proposal);
         };
@@ -593,6 +628,7 @@
                     return;
                 }
                 if (meta) currentCustomMeta = meta;
+                mm.__customPrevMapId = null;
             }
             originalExecute(mapId, options);
         };
@@ -616,13 +652,25 @@
             }
             if (msg && msg.type === 'map_sync_current' && msg.mapId === 'custom' && msg.custom) {
                 pendingCustomMeta = msg.custom;
+                const follow = () => {
+                    if (mm.currentMapId === 'custom' && currentCustomMeta &&
+                        msg.custom.hash !== currentCustomMeta.hash &&
+                        !(window.MultiplayerManager && window.MultiplayerManager.isSyncing)) {
+                        // 同じcustom IDでも別マップなら確定通知で切り替える
+                        mm.currentMapId = 'custom_prev';
+                    }
+                    currentCustomMeta = msg.custom;
+                    originalHandle(msg);
+                };
                 if (!hasCustomData(msg.custom)) {
-                    fetchCustomMap(msg.custom).then(() => { currentCustomMeta = msg.custom; originalHandle(msg); })
+                    fetchCustomMap(msg.custom).then(follow)
                         .catch(() => {
                             log('<span style="color:#ffaaaa;">オリジナルマップのデータを受け取れませんでした。</span>');
                         });
                     return;
                 }
+                follow();
+                return;
             }
             originalHandle(msg);
         };
@@ -795,7 +843,7 @@
             bar.style.background = over ? '#f44336' : '#4CAF50';
         }
         if (saveBtn) {
-            const canSave = !over && Creative.blocks.size > 0;
+            const canSave = !over && Creative.blocks.size > 0 && !!Creative.author;
             saveBtn.disabled = !canSave;
             saveBtn.style.opacity = canSave ? '1' : '0.45';
         }
@@ -1083,6 +1131,10 @@
     function startMultiCreate() {
         if (Creative.ws) {
             showInviteAddress();
+            return;
+        }
+        if (!Creative.isGravityAuthor) {
+            alert('マルチプレイ申請（共同クリエイトの部屋作り）はGRAVITY側から行ってください。招待アドレスを受け取った人は、そのアドレスから参加できます。');
             return;
         }
         const roomId = 'creative-' + Math.random().toString(36).slice(2, 10) +
@@ -1439,28 +1491,29 @@
         });
     }
     function composeQrImage(qrCanvas, preview) {
-        // お絵描きバトルと同じ1560×880合成: 左QR、右スクリーンショット、上にアイコンと名前
+        // お絵描きバトルと同じ1560×1020合成: 左QR、右スクリーンショット、上にアイコンと名前
         const canvas = document.createElement('canvas');
         canvas.width = 1560;
-        canvas.height = 880;
+        canvas.height = 1020;
         const ctx = canvas.getContext('2d');
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(qrCanvas, 40, 40);
+        // QR(800px)には文字を重ねない。見出しは上の余白に置く。
+        ctx.drawImage(qrCanvas, 40, 180);
         ctx.fillStyle = '#000000';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.font = 'bold 40px sans-serif';
-        ctx.fillText('オリジナルマップ', 440, 80);
+        ctx.fillText('オリジナルマップ', 440, 90);
 
         if (preview) {
             preview.render();
             const shot = preview.renderer.domElement;
-            // 右枠 880〜1520 × 160〜800 に、縦横比を崩さず中央切り取りで収める
+            // 右枠 880〜1520 × 260〜900 に、縦横比を崩さず中央切り取りで収める
             const side = Math.min(shot.width, shot.height);
             ctx.drawImage(shot,
                 (shot.width - side) / 2, (shot.height - side) / 2, side, side,
-                880, 160, 640, 640);
+                880, 260, 640, 640);
             if (typeof preview.dispose === 'function') preview.dispose();
         }
 
@@ -1473,22 +1526,22 @@
             if (iconImg) {
                 ctx.save();
                 ctx.beginPath();
-                ctx.arc(startX + 24, 80, 24, 0, Math.PI * 2);
+                ctx.arc(startX + 24, 90, 24, 0, Math.PI * 2);
                 ctx.closePath();
                 ctx.clip();
-                ctx.drawImage(iconImg, startX, 56, 48, 48);
+                ctx.drawImage(iconImg, startX, 66, 48, 48);
                 ctx.restore();
                 ctx.textAlign = 'left';
                 ctx.fillStyle = '#333333';
-                ctx.fillText(author, startX + 64, 80);
+                ctx.fillText(author, startX + 64, 90);
             } else if (Creative.authorIcon) {
                 ctx.textAlign = 'center';
                 ctx.fillStyle = '#333333';
-                ctx.fillText(Creative.authorIcon + ' ' + author, 1200, 80);
+                ctx.fillText(Creative.authorIcon + ' ' + author, 1200, 90);
             } else {
                 ctx.textAlign = 'center';
                 ctx.fillStyle = '#333333';
-                ctx.fillText(author, 1200, 80);
+                ctx.fillText(author, 1200, 90);
             }
             const url = canvas.toDataURL('image/png');
             showCreativeDialog(
