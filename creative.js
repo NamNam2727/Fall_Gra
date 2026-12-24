@@ -1370,6 +1370,59 @@
         log('<span style="color:#ffcc00;">🚩 スポーン地点をここに決めました。</span>');
     }
 
+    // 既存マップ（map_list）を編集用に読み込む。スポーンはそのマップの
+    // spawnGrid・地表高度・spawnAngleを使う。作者名は現在の作成者のまま
+    // （QR保存時は読み込んだ人／共同時はGRAVITY作成者の名前になる）。
+    function loadExistingMap(mapData) {
+        const apply = () => {
+            const data = window['MapData_' + mapData.id];
+            if (!data || !data.blocks) {
+                alert('マップデータを読み込めませんでした。');
+                return;
+            }
+            const blocks = new Map();
+            data.blocks.forEach((b) => {
+                blocks.set(cellKey(b[0], b[1], b[2]),
+                    b[3] === 'slope' ? { type: 'slope', dir: b[4] } : { type: 'full' });
+            });
+            let spawn = null;
+            if (mapData.spawnGrid) {
+                let y = 2;
+                if (window.MapGenerator &&
+                    typeof window.MapGenerator.getColumnSurfaceUnits === 'function') {
+                    const surface = window.MapGenerator.getColumnSurfaceUnits(
+                        data, mapData.spawnGrid.row, mapData.spawnGrid.col);
+                    if (surface !== null && surface !== undefined) y = surface;
+                }
+                spawn = {
+                    x: mapData.spawnGrid.row,
+                    z: mapData.spawnGrid.col,
+                    y: y,
+                    angle: typeof mapData.spawnAngle === 'number'
+                        ? mapData.spawnAngle - Math.PI : 0
+                };
+            }
+            Creative.gotRemoteState = true;
+            applyDecodedMap({ blocks: blocks, spawn: spawn, author: Creative.author });
+            broadcastCreativeState(true);
+            log('<span style="color:#aaffaa;">既存マップ「' + escapeHtml(mapData.title) +
+                '」を読み込みました。</span>');
+        };
+        if (window['MapData_' + mapData.id]) {
+            apply();
+        } else if (window.loadGameScript) {
+            window.loadGameScript(mapData.script, (success) => {
+                if (success === false) {
+                    alert('マップデータを読み込めませんでした。');
+                    return;
+                }
+                apply();
+            });
+        } else {
+            alert('マップデータを読み込めませんでした。');
+        }
+    }
+
     function showLoadDialog() {
         showCreativeDialog(
             '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">マップ読み込み</div>' +
@@ -1379,6 +1432,8 @@
             '<label style="font-size:13px;">縦 <input id="creative-flat-d" type="number" value="30" min="1" style="width:64px;padding:8px;border-radius:6px;border:1px solid #555;background:#222;color:white;font-size:16px;"></label>' +
             '<button id="creative-flat-btn" class="creative-dialog-btn" style="flex:1;">フラットを作る</button>' +
             '</div>' +
+            '<div style="font-size:13px;margin:12px 0 8px;">既存マップから読み込む</div>' +
+            '<div id="creative-existing-maps" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>' +
             '<button id="creative-load-qr-btn" class="creative-dialog-btn">📷 QR画像から読み込む</button>' +
             '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
         const flatBtn = document.getElementById('creative-flat-btn');
@@ -1389,6 +1444,19 @@
             createFlat(w, d);
             log('<span style="color:#aaffaa;">フラットを作りました。スロットをタップして道具を選んでください。</span>');
         });
+        const existingBox = document.getElementById('creative-existing-maps');
+        if (existingBox && window.MapList) {
+            window.MapList.forEach((mapData) => {
+                const btn = document.createElement('button');
+                btn.className = 'creative-dialog-btn secondary';
+                btn.textContent = '🗺 ' + mapData.title;
+                btn.addEventListener('click', () => {
+                    closeCreativeDialog();
+                    loadExistingMap(mapData);
+                });
+                existingBox.appendChild(btn);
+            });
+        }
         const qrBtn = document.getElementById('creative-load-qr-btn');
         if (qrBtn) qrBtn.addEventListener('click', () => {
             closeCreativeDialog();
