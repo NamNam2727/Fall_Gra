@@ -48,7 +48,7 @@
     // ==========================================
     const LIB_URLS = {
         pako: 'https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js',
-        QRCode: 'https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js',
+        QRCode: 'https://cdn.jsdelivr.net/npm/qrcode@1.5.1/build/qrcode.min.js',
         jsQR: 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js'
     };
     const libPromises = {};
