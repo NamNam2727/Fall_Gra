@@ -1564,6 +1564,30 @@
         }
     }
 
+    function showCreativeMenu() {
+        showCreativeDialog(
+            '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">メニュー</div>' +
+            '<button id="creative-load-btn" class="creative-dialog-btn">📂 読み込み</button>' +
+            '<button id="creative-save-btn" class="creative-dialog-btn" style="margin-top:8px;">💾 QR保存</button>' +
+            '<button id="creative-multi-btn" class="creative-dialog-btn" style="margin-top:8px;">👥 マルチプレイ申請</button>' +
+            '<button id="creative-title-btn" class="creative-dialog-btn" style="margin-top:8px;">🏠 タイトルへ</button>' +
+            '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
+        document.getElementById('creative-load-btn').addEventListener('click', showLoadDialog);
+        document.getElementById('creative-save-btn').addEventListener('click', showSaveDialog);
+        document.getElementById('creative-multi-btn').addEventListener('click', () => {
+            closeCreativeDialog();
+            startMultiCreate();
+        });
+        document.getElementById('creative-title-btn').addEventListener('click', () => {
+            saveWorkToStorage();
+            // 全てリフレッシュしてJS読み込み前から始める。
+            // 招待URLパラメータ等が残って再入室しないよう除去する。
+            // localStorageの作業中データは消さない。
+            location.replace(location.pathname);
+        });
+        bindDialogClose();
+    }
+
     function setupCreativeUI() {
         if (document.getElementById('creative-ui')) return;
         const style = document.createElement('style');
@@ -1577,7 +1601,7 @@
             '.creative-tool-btn{padding:12px 4px;background:#2a2a35;color:white;font-size:24px;' +
             'border:2px solid #555;border-radius:10px;cursor:pointer;}' +
             '.creative-tool-btn:active{background:#4a4020;border-color:#ffcc00;}' +
-            'body.creative-mode #minigame-btn,body.creative-mode #map-change-btn{display:none !important;}';
+            'body.creative-mode #minigame-btn,body.creative-mode #map-change-btn,body.creative-mode #how-to-play-btn{display:none !important;}';
         document.head.appendChild(style);
         document.body.classList.add('creative-mode');
 
@@ -1595,12 +1619,7 @@
             '<div id="creative-gauge-text" style="font-size:12px;margin-top:4px;">容量 0 / ' + QR_LIMIT + ' バイト</div>' +
             '<div style="height:8px;background:rgba(255,255,255,0.2);border-radius:4px;margin-top:4px;overflow:hidden;">' +
             '<div id="creative-gauge-bar" style="height:100%;width:0%;background:#4CAF50;"></div></div></div>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-            '<button id="creative-load-btn" class="creative-menu-btn">📂 読み込み</button>' +
-            '<button id="creative-save-btn" class="creative-menu-btn">💾 QR保存</button>' +
-            '<button id="creative-multi-btn" class="creative-menu-btn">👥 マルチプレイ申請</button>' +
-            '<button id="creative-title-btn" class="creative-menu-btn">🏠 タイトルへ</button>' +
-            '</div>';
+            '<button id="creative-menu-btn" class="creative-menu-btn" style="align-self:flex-start;">☰ メニュー</button>';
         const menuStyle = document.createElement('style');
         menuStyle.innerHTML = '.creative-menu-btn{padding:8px 10px;background:rgba(40,40,60,0.9);' +
             'border:2px solid rgba(255,204,0,0.9);border-radius:8px;color:white;font-weight:bold;' +
@@ -1611,13 +1630,7 @@
         panel.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: false });
         panel.addEventListener('mousedown', (e) => e.stopPropagation());
 
-        document.getElementById('creative-load-btn').addEventListener('click', showLoadDialog);
-        document.getElementById('creative-save-btn').addEventListener('click', showSaveDialog);
-        document.getElementById('creative-multi-btn').addEventListener('click', startMultiCreate);
-        document.getElementById('creative-title-btn').addEventListener('click', () => {
-            saveWorkToStorage();
-            location.reload();
-        });
+        document.getElementById('creative-menu-btn').addEventListener('click', showCreativeMenu);
 
         // カメラ角度ボタン⇧⇩（右上。ミニゲームボタンが無い分を使う）
         const camPanel = document.createElement('div');
@@ -1649,8 +1662,8 @@
             btn.addEventListener('mouseup', end);
             btn.addEventListener('mouseleave', end);
         };
-        bindPitch('creative-cam-up', 0.08);   // 少し上を見る（床の下に置ける）
-        bindPitch('creative-cam-down', -0.08);
+        bindPitch('creative-cam-up', 0.03);   // 少し上を見る（床の下に置ける）
+        bindPitch('creative-cam-down', -0.03);
 
         // スロットタップで選択パネル（アイテム使用より先に拾う）
         const slot = document.getElementById('item-slot');
