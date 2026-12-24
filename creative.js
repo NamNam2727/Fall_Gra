@@ -723,6 +723,7 @@
         ws: null,
         roomId: null,
         isHost: false,
+        externalCount: null, // 共同編集の外部参加者数(Worker通知)。ホストは0人の間送信を止める
         inviteUrl: null,
         gotRemoteState: false,
         saveTimer: null,
@@ -1003,8 +1004,22 @@
     // 編集は置いた人側で即時反映して共有する（ホストなし・緩い同期）。
     // ==========================================
     function sendCreative(data) {
+        // 消費削減: ホスト(GRAVITY側)は外部編集者がいない間、位置・編集等の
+        // 送信を止める(ハートビートは維持)。入ってきたら状態を送り直す。
+        // ゲスト(外部側)は常時送る。溜めもしない(状態は入室時に送り直す)。
+        if (Creative.isHost && !(Creative.externalCount > 0)) return;
         if (Creative.ws && Creative.ws.readyState === WebSocket.OPEN) {
             try { Creative.ws.send(JSON.stringify({ kind: 'game', data: data })); } catch (e) { /* 無視 */ }
+        }
+    }
+    function setCreativeExternalCount(count) {
+        if (typeof count !== 'number' || !isFinite(count) || count < 0) return;
+        const prev = Creative.externalCount;
+        Creative.externalCount = Math.floor(count);
+        if (Creative.isHost && (prev === null || prev === 0) && Creative.externalCount > 0) {
+            // 外部編集者が入ってきた: 現在のマップ状態と自分の位置を送る
+            broadcastCreativeState();
+            if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
         }
     }
     function broadcastCreativeState(force) {
@@ -1025,6 +1040,7 @@
     function connectCreativeRoom(roomId, asHost) {
         Creative.roomId = roomId;
         Creative.isHost = !!asHost;
+        Creative.externalCount = null;
         const info = myInfo();
         const params = new URLSearchParams();
         params.set('role', asHost ? 'gravity' : 'external');
@@ -1071,8 +1087,17 @@
     function handleCreativeLinkMessage(msg) {
         if (msg.kind === 'welcome') {
             (msg.roster || []).forEach((user) => addCreativeRemotePlayer(user));
+            if (typeof msg.externalCount === 'number') {
+                setCreativeExternalCount(msg.externalCount);
+            } else {
+                setCreativeExternalCount((msg.roster || []).filter((u) => u.role === 'external').length);
+            }
             if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
             if (!Creative.isHost) sendCreative({ type: 'creative_state_request' });
+            return;
+        }
+        if (msg.kind === 'external_count') {
+            setCreativeExternalCount(msg.count);
             return;
         }
         if (msg.kind === 'join') {

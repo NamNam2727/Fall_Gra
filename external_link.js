@@ -13,6 +13,11 @@
 //    申請/投票/スコア/固有同期・アイテム使用を送り、他の人のそれらと
 //    マップ変更などを受け取る(マップ変更の申請だけは外部からはしない)。
 //  - Cloudflareが落ちてもGRAVITY内のプレイはそのまま続く(外部だけ切れる)。
+//  - 消費削減: Workerが外部参加者数を通知し(welcomeのexternalCountと
+//    kind:'external_count')、0人の間はGRAVITY側からCloudflareへの
+//    位置・チャット等リレー送信を止める(ハートビートは維持)。
+//    0→1人になった瞬間に送信を再開し、pos_req往復で現在位置・マップ・
+//    アイテム・ミニゲーム状態を外部参加者へ同期し直す。
 //
 // 外部参加者もミニゲームに本参加できる(申請・投票・プレイ・結果まで同期)。
 // =====================================
@@ -159,6 +164,37 @@
     }
     let lastSendAt = 0;
     let lastRecvAt = 0;
+    // 外部参加者数(Worker通知)。null=未確定(welcome前)。
+    // GRAVITY側は0人(未確定含む)の間Cloudflareへのリレー送信を止める。
+    // 外部参加者自身は常時送る。welcomeの名簿からも数えるので、
+    // 通知の無い旧Workerでも入室時点の人数は分かる。
+    let externalCount = null;
+    let relaySuppressedCount = 0;
+    function relayEnabled() {
+        if (isExternal()) return true;
+        return externalCount !== null && externalCount > 0;
+    }
+    function setExternalCount(count) {
+        if (typeof count !== 'number' || !isFinite(count) || count < 0) return;
+        const prev = externalCount;
+        externalCount = Math.floor(count);
+        if (isExternal()) return;
+        if ((prev === null || prev === 0) && externalCount > 0) {
+            // 外部参加者が入ってきた: 送信を再開し、現在状態を同期し直す。
+            // 自分の位置を送り、pos_reqで相手(外部含む全員)の位置・マップ・
+            // アイテム・ミニゲーム状態を取り直す。相手側も入室直後にpos_reqを
+            // 送るので、その応答でも位置・マップ等が届く。
+            if (window.MultiplayerManager) {
+                window.MultiplayerManager.forceSendPos();
+                lastPosReqAt = Date.now();
+                window.MultiplayerManager.requestPositions();
+            }
+        } else if (prev !== null && prev > 0 && externalCount === 0) {
+            // 外部参加者が全員退出: 送信停止に戻る。切断中に溜まった分も
+            // 届ける相手がいないので捨てる(再入室時はpos_reqで取り直す)。
+            pendingSends.length = 0;
+        }
+    }
     let joinCode = null; // 数字ルームIDから変換した英字コード(フォールバック)
     let joinCode4 = null; // Cloudflare台帳が発行した4桁入室コード(主表示)
     let codeAnnounced = false;
@@ -362,8 +398,17 @@
             if (msg.code) setJoinCode4(msg.code);
             reconcileRoster(msg.roster || []);
             (msg.roster || []).forEach(addRemotePlayer);
+            // 外部参加者数を確定させる(旧Workerは名簿から数える)。
+            // 0人ならこの後のforceSendPosも含めリレー送信は止まったまま。
+            if (typeof msg.externalCount === 'number') {
+                setExternalCount(msg.externalCount);
+            } else {
+                setExternalCount((msg.roster || []).filter((u) => u.role === 'external').length);
+            }
             // 相手が再接続してきた場合に備え、自分の位置を送り直す
             if (window.MultiplayerManager) window.MultiplayerManager.forceSendPos();
+        } else if (msg.kind === 'external_count') {
+            setExternalCount(msg.count);
         } else if (msg.kind === 'code') {
             setJoinCode4(msg.code);
         } else if (msg.kind === 'join') {
@@ -461,6 +506,10 @@
             }
             originalSendData(data);
             if (data && RELAY_TYPES.has(data.type)) {
+                // 外部参加者がいない間はCloudflareへ流さない(消費削減)。
+                // SDK側の送信は上で済んでいるのでGRAVITY同士は今まで通り。
+                // 溜めもしない(外部入室時にpos_req往復で現在状態を同期する)。
+                if (!relayEnabled()) { relaySuppressedCount++; return; }
                 sendToLink(data);
             }
         };
@@ -585,6 +634,9 @@
                 lastCloseCode: lastCloseCode,
                 stopped: stopped,
                 pendingSends: pendingSends.length,
+                externalCount: externalCount,
+                relayEnabled: relayEnabled(),
+                relaySuppressedCount: relaySuppressedCount,
                 lastSendAt: lastSendAt,
                 lastRecvAt: lastRecvAt,
                 wrapped: !!(window.MultiplayerManager && window.MultiplayerManager.__externalLinkWrapped),
