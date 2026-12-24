@@ -1702,7 +1702,10 @@
         };
     }
 
-    // 面タップでブロック適用。ドラッグ（ジョイスティック）と区別する。
+    // 面タップでブロック適用。短いタップで指がほぼ動いていない時だけ実行し、
+    // 長押し・ドラッグ・ジョイスティック操作ではキャンセルする。
+    const TAP_MAX_MS = 250;    // これより長く押したら長押し扱いで設置/削除しない
+    const TAP_MAX_DIST = 10;   // px。これより動いたらドラッグ扱いで設置/削除しない
     function setupFaceTap() {
         if (window.__creativeFaceTapBound) return;
         window.__creativeFaceTapBound = true;
@@ -1715,26 +1718,47 @@
         const onDown = (x, y, target, id) => {
             if (!isCreative() || Creative.tool === 'empty') return;
             if (isUiTarget(target)) return;
-            startInfo = { x: x, y: y, id: id, time: Date.now() };
+            if (startInfo) { startInfo.cancelled = true; return; } // 複数指はキャンセル
+            startInfo = { x: x, y: y, id: id, time: Date.now(), cancelled: false };
+        };
+        const onMove = (x, y, id) => {
+            if (!startInfo || startInfo.id !== id) return;
+            if (Math.hypot(x - startInfo.x, y - startInfo.y) > TAP_MAX_DIST) {
+                startInfo.cancelled = true; // ジョイスティックを倒した
+            }
         };
         const onUp = (x, y, id) => {
             if (!startInfo || startInfo.id !== id) return;
-            const dx = x - startInfo.x;
-            const dy = y - startInfo.y;
-            const dt = Date.now() - startInfo.time;
+            const info = startInfo;
             startInfo = null;
-            if (Math.hypot(dx, dy) > 12 || dt > 500) return;
+            if (info.cancelled) return;
+            if (Math.hypot(x - info.x, y - info.y) > TAP_MAX_DIST) return;
+            if (Date.now() - info.time > TAP_MAX_MS) return; // 長押し
             applyFaceTap(x, y);
+        };
+        const onCancel = (id) => {
+            if (startInfo && startInfo.id === id) startInfo = null;
         };
         document.addEventListener('touchstart', (e) => {
             const t = e.changedTouches[0];
             if (t) onDown(t.clientX, t.clientY, e.target, t.identifier);
         }, { passive: true });
+        document.addEventListener('touchmove', (e) => {
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                const t = e.changedTouches[i];
+                onMove(t.clientX, t.clientY, t.identifier);
+            }
+        }, { passive: true });
         document.addEventListener('touchend', (e) => {
             const t = e.changedTouches[0];
             if (t) onUp(t.clientX, t.clientY, t.identifier);
         }, { passive: true });
+        document.addEventListener('touchcancel', (e) => {
+            const t = e.changedTouches[0];
+            if (t) onCancel(t.identifier);
+        }, { passive: true });
         document.addEventListener('mousedown', (e) => onDown(e.clientX, e.clientY, e.target, 'mouse'));
+        document.addEventListener('mousemove', (e) => onMove(e.clientX, e.clientY, 'mouse'));
         document.addEventListener('mouseup', (e) => onUp(e.clientX, e.clientY, 'mouse'));
     }
 
