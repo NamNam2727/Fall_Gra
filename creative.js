@@ -9,7 +9,8 @@
 //    かQRマップ読み込みを選ぶ。
 //  - アイテムスロットをタップすると選択パネル（削除／フル／坂道8方向／
 //    歩行・飛行切り替え／空＝テストプレイ／スポーン＝現在地と向き）。
-//    ブロックの面タップで適用。右上にカメラ角度ボタン⇧⇩。
+//    ブロックの面タップで適用。右上のボタンでカメラ/移動モード切替。
+//    カメラモードではドラッグでカメラ角度（上下含む）と向きを制御。
 //    補助機能（元に戻す・範囲塗り・対称）は入れない。
 //  - サイズ・高さ上限なし。端が消えたり下面が増減したらその都度
 //    サイズを更新する（内部座標は負方向にも拡張できる絶対座標）。
@@ -811,6 +812,7 @@
         slopeDir: 'east',
         fly: true,
         cameraPitch: 0,
+        controlMode: 'move', // 'move'=ドラッグで移動 / 'camera'=ドラッグでカメラ・向き
         origin: { x: 0, y: 0, z: 0 },
         size: [0, 0, 0],
         compressedSize: 0,
@@ -1855,38 +1857,31 @@
 
         document.getElementById('creative-menu-btn').addEventListener('click', showCreativeMenu);
 
-        // カメラ角度ボタン⇧⇩（右上。ミニゲームボタンが無い分を使う）
+        // カメラ/移動モード切替ボタン（右上。ミニゲームボタンが無い分を使う）
         const camPanel = document.createElement('div');
         camPanel.id = 'creative-camera-ui';
         camPanel.style.cssText = 'position:absolute;right:10px;top:' + (topExclusion + 15) + 'px;' +
             'z-index:200;pointer-events:auto;display:flex;flex-direction:column;gap:6px;';
         camPanel.innerHTML =
-            '<button id="creative-cam-up" class="creative-menu-btn" style="font-size:18px;padding:8px 14px;">⇧</button>' +
-            '<button id="creative-cam-down" class="creative-menu-btn" style="font-size:18px;padding:8px 14px;">⇩</button>';
+            '<button id="creative-control-mode-btn" class="creative-menu-btn" ' +
+            'style="font-size:14px;padding:10px 14px;"></button>';
         uiLayer.appendChild(camPanel);
         camPanel.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: false });
         camPanel.addEventListener('mousedown', (e) => e.stopPropagation());
-        const bindPitch = (id, delta) => {
-            const btn = document.getElementById(id);
-            let timer = null;
-            const step = () => {
-                Creative.cameraPitch = Math.max(-0.7, Math.min(0.7, Creative.cameraPitch + delta));
-            };
-            const start = (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                step();
-                timer = setInterval(step, 80);
-            };
-            const end = () => { if (timer) clearInterval(timer); timer = null; };
-            btn.addEventListener('touchstart', start, { passive: false });
-            btn.addEventListener('mousedown', start);
-            btn.addEventListener('touchend', end);
-            btn.addEventListener('mouseup', end);
-            btn.addEventListener('mouseleave', end);
+        const modeBtn = document.getElementById('creative-control-mode-btn');
+        const refreshModeBtn = () => {
+            const cam = Creative.controlMode === 'camera';
+            modeBtn.textContent = cam ? '🎥 カメラモード' : '🚶 移動モード';
+            modeBtn.style.borderColor = cam ? '#4fc3f7' : 'rgba(255,204,0,0.9)';
         };
-        bindPitch('creative-cam-up', 0.03);   // 少し上を見る（床の下に置ける）
-        bindPitch('creative-cam-down', -0.03);
+        refreshModeBtn();
+        modeBtn.addEventListener('click', () => {
+            Creative.controlMode = Creative.controlMode === 'camera' ? 'move' : 'camera';
+            refreshModeBtn();
+            log(Creative.controlMode === 'camera'
+                ? '<span style="color:#aee7ff;">🎥 カメラモード: ドラッグでカメラと向きを変えます。</span>'
+                : '<span style="color:#ffe9a8;">🚶 移動モード: ドラッグで移動します。</span>');
+        });
 
         // スロットタップで選択パネル（アイテム使用より先に拾う）
         const slot = document.getElementById('item-slot');
@@ -1923,6 +1918,75 @@
             target.y += Math.sin(Creative.cameraPitch) * dist * 0.55;
             cam.lookAt(target);
         };
+    }
+
+    // カメラモード: ドラッグでカメラ角度（左右・上下）とプレイヤーの向きを制御。
+    // 短いタップは面タップ設置/削除に譲り、ドラッグが始まったらジョイスティック側の
+    // 移動入力を止める（captureでmoveを止めるのでmoveVectorは0のまま）。
+    const CAM_DRAG_SENS_X = 0.005;  // rad/px（横ドラッグ約360pxで約103度）
+    const CAM_DRAG_SENS_Y = 0.004;  // rad/px（縦ドラッグ）
+    const CAM_PITCH_MAX = 0.7;      // 見上げ/見下ろしの上限（従来⇧⇩と同じ）
+    function setupCameraDrag() {
+        if (window.__creativeCameraDragBound) return;
+        window.__creativeCameraDragBound = true;
+        let drag = null;
+        const isUiTarget = (target) => {
+            return !!(target && typeof target.closest === 'function' &&
+                target.closest('#creative-ui,#creative-camera-ui,#creative-dialog,' +
+                    '#item-slot,#jump-btn,#bottomUIContainer,#member-window,#map-window,' +
+                    'button,input,textarea,select,a'));
+        };
+        const active = () => isCreative() && Creative.controlMode === 'camera';
+        const onDown = (x, y, target, id) => {
+            if (!active() || isUiTarget(target)) return;
+            if (drag) { drag.cancelled = true; return; } // 複数指は無効
+            drag = { id: id, startX: x, startY: y, lastX: x, lastY: y,
+                     dragging: false, cancelled: false };
+        };
+        const onMove = (x, y, id, e) => {
+            if (!drag || drag.id !== id || drag.cancelled) return;
+            if (!drag.dragging &&
+                Math.hypot(x - drag.startX, y - drag.startY) <= TAP_MAX_DIST) return;
+            drag.dragging = true;
+            const jb = document.getElementById('joystick-base');
+            if (jb) jb.style.display = 'none';
+            // ジョイスティックの移動入力と面タップ誤設置を止める
+            if (e) { e.stopPropagation(); if (e.cancelable) e.preventDefault(); }
+            const dx = x - drag.lastX, dy = y - drag.lastY;
+            drag.lastX = x; drag.lastY = y;
+            const ctx = window.mainContext;
+            if (!ctx) return;
+            // 右ドラッグで右を向く、上ドラッグで上を見る（床下設置用）
+            ctx.cameraAngle -= dx * CAM_DRAG_SENS_X;
+            Creative.cameraPitch = Math.max(-CAM_PITCH_MAX,
+                Math.min(CAM_PITCH_MAX, Creative.cameraPitch - dy * CAM_DRAG_SENS_Y));
+            // プレイヤーの向きもカメラの向きに合わせる
+            ctx.currentFacingAngle = ctx.cameraAngle + Math.PI;
+        };
+        const onUp = (id) => { if (drag && drag.id === id) drag = null; };
+        document.addEventListener('touchstart', (e) => {
+            const t = e.changedTouches[0];
+            if (t) onDown(t.clientX, t.clientY, e.target, t.identifier);
+        }, { capture: true, passive: true });
+        document.addEventListener('touchmove', (e) => {
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                const t = e.changedTouches[i];
+                onMove(t.clientX, t.clientY, t.identifier, e);
+            }
+        }, { capture: true, passive: false });
+        document.addEventListener('touchend', (e) => {
+            const t = e.changedTouches[0];
+            if (t) onUp(t.identifier);
+        }, { capture: true, passive: true });
+        document.addEventListener('touchcancel', (e) => {
+            const t = e.changedTouches[0];
+            if (t) onUp(t.identifier);
+        }, { capture: true, passive: true });
+        document.addEventListener('mousedown', (e) =>
+            onDown(e.clientX, e.clientY, e.target, 'mouse'), { capture: true });
+        document.addEventListener('mousemove', (e) =>
+            onMove(e.clientX, e.clientY, 'mouse', e), { capture: true });
+        document.addEventListener('mouseup', () => onUp('mouse'), { capture: true });
     }
 
     // 面タップでブロック適用。短いタップで指がほぼ動いていない時だけ実行し、
@@ -2088,6 +2152,7 @@
         wrapCreativeRespawn();
         wrapCameraPitch();
         setupFaceTap();
+        setupCameraDrag();
         wrapCreativeSend();
         setFlyMode(true);
         ensureLibs(['pako']).then(() => updateGauge());
