@@ -540,8 +540,6 @@
                     try {
                         const base64 = bytesToBase64(encodeMap(decoded));
                         const meta = { author: decoded.author, hash: hashText(base64) };
-                        const prevIndex = mm.listIndex;
-                        const prevPendingMeta = pendingCustomMeta;
                         registerCustomMap(decoded);
                         loadedCustomMeta = meta;
                         pendingCustomMeta = meta;
@@ -549,21 +547,31 @@
                         // 選択画面をオリジナルマップへ切り替える。
                         selectCustomInSelector();
                         mm.__customSelectOnOpen = true;
-                        mm.__customUploadPromise = uploadCustomMap(base64, decoded.author).then(() => {
+                        // サーバーへ載せる処理が失敗しても選択は戻さない。
+                        // 写真選択で画面が切り替わった直後は接続が不安定で
+                        // 失敗しやすく、選択が戻ると読み込めたか分からなく
+                        // なるため。自動で再試行し、それでも駄目なら申請時に
+                        // もう一度載せ直す。
+                        mm.__customPendingUpload = { base64: base64, author: decoded.author, meta: meta };
+                        const tryUpload = (attempt) => uploadCustomMap(base64, decoded.author)
+                            .catch((e) => {
+                                if (attempt >= 3) throw e;
+                                return new Promise((resolve) => setTimeout(resolve, attempt * 1000))
+                                    .then(() => tryUpload(attempt + 1));
+                            });
+                        mm.__customUploadPromise = tryUpload(1).then(() => {
                             mm.__customUploadPromise = null;
+                            if (mm.__customPendingUpload && mm.__customPendingUpload.meta === meta) {
+                                mm.__customPendingUpload = null;
+                            }
                             log('<span style="color:#e1bee7;">' +
                                 escapeHtml(decoded.author || 'だれか') +
                                 'のオリジナルマップを読み込みました。「このマップに変更する」で申請できます。</span>');
                         }).catch((e) => {
                             mm.__customUploadPromise = null;
-                            alert(e.message);
-                            // 載せられなかったら読み込み失敗として選択を戻す
-                            if (pendingCustomMeta === meta) {
-                                pendingCustomMeta = prevPendingMeta;
-                                mm.__customSelectOnOpen = false;
-                                mm.listIndex = prevIndex;
-                                mm.renderCurrentMap();
-                            }
+                            // 選択はオリジナルマップのまま維持する。
+                            // 申請ボタンを押した時に載せ直しを試みる。
+                            log('<span style="color:#ffaaaa;">オリジナルマップをサーバーへ載せられませんでした。「このマップに変更する」を押すともう一度試します。</span>');
                         });
                     } catch (e) {
                         alert('マップデータの処理に失敗しました。');
@@ -603,6 +611,27 @@
                             mm.proposeMapChange();
                         }
                     });
+                    return;
+                }
+                // 読み込み時のアップロードが失敗していたら、申請前に
+                // 載せ直す。失敗しても選択はオリジナルマップのまま。
+                if (mm.__customPendingUpload) {
+                    const pending = mm.__customPendingUpload;
+                    mm.__customUploadPromise = uploadCustomMap(pending.base64, pending.author)
+                        .then(() => {
+                            mm.__customUploadPromise = null;
+                            if (mm.__customPendingUpload === pending) {
+                                mm.__customPendingUpload = null;
+                            }
+                            const cur = window.MapList && window.MapList[mm.listIndex];
+                            if (pendingCustomMeta && cur && cur.id === 'custom' &&
+                                !mm.currentProposal) {
+                                mm.proposeMapChange();
+                            }
+                        }).catch((e) => {
+                            mm.__customUploadPromise = null;
+                            alert(e.message);
+                        });
                     return;
                 }
                 mm.__proposingCustomMeta = pendingCustomMeta || currentCustomMeta;
