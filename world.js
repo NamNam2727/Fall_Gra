@@ -390,6 +390,12 @@ window.MapManager = {
     // クリエイティブ等から「選んで読み込むだけ」で使う場合の選択コールバック。
     // null のときは通常どおりマップ変更の申請・投票に進む。
     selectorOptions: null,
+    // 選択画面に出すマップ一覧。読み込み専用モードではオリジナルマップ
+    // (custom) を除く既存マップだけにする。
+    selectorList: function() {
+        const list = window.MapList || [];
+        return this.selectorOptions ? list.filter(m => m.id !== 'custom') : list;
+    },
 
     initUI: function() {
         if (document.getElementById('map-change-btn')) return; // 二重初期化防止
@@ -555,17 +561,19 @@ window.MapManager = {
         closeBtn.addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); cancelSelector(); }, {passive: false});
         
         mapWindow.querySelector('#map-prev-btn').addEventListener('click', () => {
-            this.listIndex = (this.listIndex - 1 + window.MapList.length) % window.MapList.length;
+            const list = this.selectorList();
+            this.listIndex = (this.listIndex - 1 + list.length) % list.length;
             this.renderCurrentMap();
         });
         mapWindow.querySelector('#map-next-btn').addEventListener('click', () => {
-            this.listIndex = (this.listIndex + 1) % window.MapList.length;
+            const list = this.selectorList();
+            this.listIndex = (this.listIndex + 1) % list.length;
             this.renderCurrentMap();
         });
         mapWindow.querySelector('#map-start-btn').addEventListener('click', () => {
             const opts = this.selectorOptions;
             if (opts && typeof opts.onSelect === 'function') {
-                const mapData = window.MapList[this.listIndex];
+                const mapData = this.selectorList()[this.listIndex];
                 this.closeSelector();
                 if (mapData) opts.onSelect(mapData);
             } else {
@@ -675,7 +683,7 @@ window.MapManager = {
             headerTitle.innerText = (options && options.title) || 'マップ選択';
         }
         document.getElementById('map-window').style.display = 'flex';
-        this.listIndex = window.MapList.findIndex(m => m.id === this.currentMapId);
+        this.listIndex = this.selectorList().findIndex(m => m.id === this.currentMapId);
         if (this.listIndex === -1) this.listIndex = 0;
         
         const container = document.getElementById('map-preview-area');
@@ -701,9 +709,10 @@ window.MapManager = {
     },
 
     renderCurrentMap: function() {
-        if (!window.MapList || window.MapList.length === 0) return;
-        if (this.listIndex < 0 || this.listIndex >= window.MapList.length) this.listIndex = 0;
-        const mapData = window.MapList[this.listIndex];
+        const list = this.selectorList();
+        if (list.length === 0) return;
+        if (this.listIndex < 0 || this.listIndex >= list.length) this.listIndex = 0;
+        const mapData = list[this.listIndex];
         this.preview.requestedMapId = mapData.id;
         document.getElementById('map-title-display').innerText = mapData.title;
         document.getElementById('map-desc-display').innerText = mapData.description;
@@ -763,7 +772,7 @@ window.MapManager = {
         this.preview.reqId = requestAnimationFrame(() => this.animatePreview());
         if (!this.preview.renderer || !this.preview.scene || !this.preview.camera) return;
 
-        const mapDataInfo = window.MapList[this.listIndex];
+        const mapDataInfo = this.selectorList()[this.listIndex];
         let mapW = 21, mapD = 21;
         if (mapDataInfo && window['MapData_' + mapDataInfo.id] && window.MapGenerator) {
             const dims = window.MapGenerator.mapSize(window['MapData_' + mapDataInfo.id]);
