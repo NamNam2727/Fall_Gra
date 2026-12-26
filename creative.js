@@ -494,6 +494,31 @@
             };
         }
 
+        // 選択画面の表示（プレビュー・名前・説明）をオリジナルマップへ切り替える
+        function selectCustomInSelector() {
+            const list = (typeof mm.selectorList === 'function')
+                ? mm.selectorList() : (window.MapList || []);
+            const idx = list.findIndex((m) => m.id === 'custom');
+            if (idx >= 0) {
+                mm.listIndex = idx;
+                mm.renderCurrentMap();
+            }
+        }
+
+        // QR読み込み後に選択画面を開き直した場合も、最初は
+        // オリジナルマップを選択した状態で出す（1回だけ）。
+        if (typeof mm.openSelector === 'function' && !mm.__customOpenWrapped) {
+            mm.__customOpenWrapped = true;
+            const originalOpenSelector = mm.openSelector.bind(mm);
+            mm.openSelector = function (options) {
+                originalOpenSelector(options);
+                if (!options && mm.__customSelectOnOpen && pendingCustomMeta) {
+                    mm.__customSelectOnOpen = false;
+                    selectCustomInSelector();
+                }
+            };
+        }
+
         // マップ選択ウィンドウに「読み込む」ボタンを付ける。
         // 申請できるのはGRAVITY側だけなので、Android参加者には出さない。
         const mapWindow = document.getElementById('map-window');
@@ -515,17 +540,31 @@
                     try {
                         const base64 = bytesToBase64(encodeMap(decoded));
                         const meta = { author: decoded.author, hash: hashText(base64) };
+                        const prevIndex = mm.listIndex;
+                        const prevPendingMeta = pendingCustomMeta;
                         registerCustomMap(decoded);
                         loadedCustomMeta = meta;
                         pendingCustomMeta = meta;
-                        uploadCustomMap(base64, decoded.author).then(() => {
-                            const idx = window.MapList.findIndex((m) => m.id === 'custom');
-                            if (idx >= 0) mm.listIndex = idx;
-                            mm.renderCurrentMap();
+                        // 読み込めたことが分かるよう、サーバーへ載せる前でも
+                        // 選択画面をオリジナルマップへ切り替える。
+                        selectCustomInSelector();
+                        mm.__customSelectOnOpen = true;
+                        mm.__customUploadPromise = uploadCustomMap(base64, decoded.author).then(() => {
+                            mm.__customUploadPromise = null;
                             log('<span style="color:#e1bee7;">' +
                                 escapeHtml(decoded.author || 'だれか') +
                                 'のオリジナルマップを読み込みました。「このマップに変更する」で申請できます。</span>');
-                        }).catch((e) => alert(e.message));
+                        }).catch((e) => {
+                            mm.__customUploadPromise = null;
+                            alert(e.message);
+                            // 載せられなかったら読み込み失敗として選択を戻す
+                            if (pendingCustomMeta === meta) {
+                                pendingCustomMeta = prevPendingMeta;
+                                mm.__customSelectOnOpen = false;
+                                mm.listIndex = prevIndex;
+                                mm.renderCurrentMap();
+                            }
+                        });
                     } catch (e) {
                         alert('マップデータの処理に失敗しました。');
                     }
@@ -552,6 +591,18 @@
                 if (isExternalPlayer()) return; // 申請はAndroid不可
                 if (!pendingCustomMeta && !currentCustomMeta) {
                     alert('先にオリジナルマップを読み込んでください。');
+                    return;
+                }
+                // サーバーへ載せ終わる前に申請されても、完了を待ってから
+                // 申請する（ボタン自体は押せる状態のまま）。
+                if (mm.__customUploadPromise) {
+                    mm.__customUploadPromise.then(() => {
+                        const cur = window.MapList && window.MapList[mm.listIndex];
+                        if (pendingCustomMeta && cur && cur.id === 'custom' &&
+                            !mm.currentProposal) {
+                            mm.proposeMapChange();
+                        }
+                    });
                     return;
                 }
                 mm.__proposingCustomMeta = pendingCustomMeta || currentCustomMeta;
