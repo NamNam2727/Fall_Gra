@@ -387,6 +387,9 @@ window.MapManager = {
     },
 
     listIndex: 0,
+    // クリエイティブ等から「選んで読み込むだけ」で使う場合の選択コールバック。
+    // null のときは通常どおりマップ変更の申請・投票に進む。
+    selectorOptions: null,
 
     initUI: function() {
         if (document.getElementById('map-change-btn')) return; // 二重初期化防止
@@ -543,8 +546,13 @@ window.MapManager = {
         mapWindow.addEventListener('mousedown', preventTouch);
         mapWindow.addEventListener('touchstart', preventTouch, {passive: false});
         const closeBtn = mapWindow.querySelector('#map-close-btn');
-        closeBtn.addEventListener('click', () => { this.closeSelector(); });
-        closeBtn.addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); this.closeSelector(); }, {passive: false});
+        const cancelSelector = () => {
+            const opts = this.selectorOptions;
+            this.closeSelector();
+            if (opts && typeof opts.onCancel === 'function') opts.onCancel();
+        };
+        closeBtn.addEventListener('click', cancelSelector);
+        closeBtn.addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); cancelSelector(); }, {passive: false});
         
         mapWindow.querySelector('#map-prev-btn').addEventListener('click', () => {
             this.listIndex = (this.listIndex - 1 + window.MapList.length) % window.MapList.length;
@@ -555,7 +563,14 @@ window.MapManager = {
             this.renderCurrentMap();
         });
         mapWindow.querySelector('#map-start-btn').addEventListener('click', () => {
-            this.proposeMapChange();
+            const opts = this.selectorOptions;
+            if (opts && typeof opts.onSelect === 'function') {
+                const mapData = window.MapList[this.listIndex];
+                this.closeSelector();
+                if (mapData) opts.onSelect(mapData);
+            } else {
+                this.proposeMapChange();
+            }
         });
 
         // 申請ポップアップのイベント
@@ -651,7 +666,14 @@ window.MapManager = {
         this.preview.mesh = null;
     },
 
-    openSelector: function() {
+    // options を渡すと申請・投票なしの「選んで読み込むだけ」モードになる
+    // (クリエイティブの既存マップ読み込み用)。省略時は通常のマップ変更。
+    openSelector: function(options) {
+        this.selectorOptions = options || null;
+        const headerTitle = document.getElementById('map-header-title');
+        if (headerTitle) {
+            headerTitle.innerText = (options && options.title) || 'マップ選択';
+        }
         document.getElementById('map-window').style.display = 'flex';
         this.listIndex = window.MapList.findIndex(m => m.id === this.currentMapId);
         if (this.listIndex === -1) this.listIndex = 0;
@@ -672,6 +694,7 @@ window.MapManager = {
     },
 
     closeSelector: function() {
+        this.selectorOptions = null;
         const mapWindow = document.getElementById('map-window');
         if (mapWindow) mapWindow.style.display = 'none';
         this.stopPreview();
@@ -686,7 +709,10 @@ window.MapManager = {
         document.getElementById('map-desc-display').innerText = mapData.description;
 
         const startBtn = document.getElementById('map-start-btn');
-        if (mapData.id === this.currentMapId) {
+        if (this.selectorOptions) {
+            startBtn.disabled = false;
+            startBtn.innerText = this.selectorOptions.buttonText || 'このマップを読み込む';
+        } else if (mapData.id === this.currentMapId) {
             startBtn.disabled = true;
             startBtn.innerText = '現在このマップにいます';
         } else {

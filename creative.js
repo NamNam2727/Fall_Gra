@@ -1457,8 +1457,7 @@
             '<label style="font-size:13px;">縦 <input id="creative-flat-d" type="number" value="30" min="1" style="width:64px;padding:8px;border-radius:6px;border:1px solid #555;background:#222;color:white;font-size:16px;"></label>' +
             '<button id="creative-flat-btn" class="creative-dialog-btn" style="flex:1;">フラットを作る</button>' +
             '</div>' +
-            '<div style="font-size:13px;margin:12px 0 8px;">既存マップから読み込む</div>' +
-            '<div id="creative-existing-maps" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>' +
+            '<button id="creative-existing-btn" class="creative-dialog-btn secondary" style="margin:12px 0;">🗺 既存のマップを読み込む</button>' +
             '<button id="creative-load-qr-btn" class="creative-dialog-btn">📷 QR画像から読み込む</button>' +
             '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
         const flatBtn = document.getElementById('creative-flat-btn');
@@ -1469,19 +1468,27 @@
             createFlat(w, d);
             log('<span style="color:#aaffaa;">フラットを作りました。スロットをタップして道具を選んでください。</span>');
         });
-        const existingBox = document.getElementById('creative-existing-maps');
-        if (existingBox && window.MapList) {
-            window.MapList.forEach((mapData) => {
-                const btn = document.createElement('button');
-                btn.className = 'creative-dialog-btn secondary';
-                btn.textContent = '🗺 ' + mapData.title;
-                btn.addEventListener('click', () => {
-                    closeCreativeDialog();
-                    loadExistingMap(mapData);
-                });
-                existingBox.appendChild(btn);
+        const existingBtn = document.getElementById('creative-existing-btn');
+        if (existingBtn) existingBtn.addEventListener('click', () => {
+            // 通常ゲームのマップ選択画面（3Dプレビュー回転）を流用し、
+            // 申請・投票なしで「選んで読み込む」だけにする。
+            if (!window.MapManager || typeof window.MapManager.openSelector !== 'function' ||
+                !window.MapList || window.MapList.length === 0) {
+                alert('マップ選択画面を開けませんでした。');
+                return;
+            }
+            if (!document.getElementById('map-window') &&
+                typeof window.MapManager.initUI === 'function') {
+                window.MapManager.initUI();
+            }
+            closeCreativeDialog();
+            window.MapManager.openSelector({
+                title: '既存のマップを読み込む',
+                buttonText: 'このマップを読み込む',
+                onSelect: (mapData) => loadExistingMap(mapData),
+                onCancel: () => showLoadDialog()
             });
-        }
+        });
         const qrBtn = document.getElementById('creative-load-qr-btn');
         if (qrBtn) qrBtn.addEventListener('click', () => {
             closeCreativeDialog();
