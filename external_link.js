@@ -56,6 +56,8 @@
     let closeCount = 0;
     let lastCloseCode = null;
     let stopped = false;
+    let welcomed = false; // welcome受信済み=Worker側にセッションが登録されている
+    const welcomeWaiters = [];
     // 接続が切れている間に送ろうとした分を捨てず、再接続後に流す。
     // (切断中に送ったチャットや移動がそのまま消えるのを防ぐ)
     // ただし種類ごとに有効期限を持つ。投票・キャンセル・爆弾などは
@@ -235,6 +237,7 @@
             return;
         }
         ws = socket;
+        welcomed = false;
         connectCount++;
 
         socket.addEventListener('open', () => {
@@ -289,6 +292,7 @@
             if (ws !== socket) return;
             if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
             ws = null;
+            welcomed = false;
             // Workerが「同じuidの新しい接続に置き換えた」(4000) と閉じた場合は
             // 再接続しない。再接続すると今度はこちらが相手を置き換え返し、
             // 別タブ・前回検証の残りクライアントと取り合いになって
@@ -395,6 +399,8 @@
 
     function handleLinkMessage(msg) {
         if (msg.kind === 'welcome') {
+            welcomed = true;
+            while (welcomeWaiters.length > 0) welcomeWaiters.shift()(true);
             if (msg.code) setJoinCode4(msg.code);
             reconcileRoster(msg.roster || []);
             (msg.roster || []).forEach(addRemotePlayer);
@@ -590,6 +596,45 @@
         if (mapBtn) mapBtn.style.display = 'none';
     }
 
+    // Worker側に自分のセッションが登録された状態を保証する。
+    // オリジナルマップのアップロードは「部屋にGRAVITY接続がある」ことが
+    // 条件のため、写真選択等で接続が落ちていた/stoppedになっていた場合は
+    // ここで再接続してwelcomeまで待つ。force=trueで既存接続も張り替える
+    // (接続は生きているのにサーバー側セッションが無い、という食い違い用)。
+    function ensureConnected(timeoutMs, force) {
+        const s = state();
+        if (!s.currentRoomId) return Promise.resolve(false);
+        if (!force && ws && ws.readyState === WebSocket.OPEN && welcomed) {
+            return Promise.resolve(true);
+        }
+        if (stopped) {
+            // pagehideで止まっていても、部屋にいる間は復帰を試みる。
+            // 写真選択でpagehideが発火する環境では、止めたままだと
+            // 以後のアップロード・外部同期が恒常的に失敗するため。
+            stopped = false;
+            reconnectCount = 0;
+        }
+        if (force && ws) {
+            const old = ws;
+            ws = null;
+            welcomed = false;
+            if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+            try { old.close(); } catch (e) {}
+        }
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        connect();
+        if (ws && ws.readyState === WebSocket.OPEN && welcomed) {
+            return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+            welcomeWaiters.push(finish);
+            setTimeout(() => finish(!!(ws && ws.readyState === WebSocket.OPEN && welcomed)),
+                timeoutMs || 6000);
+        });
+    }
+
     window.initExternalLink = function () {
         const s = state();
         if (s.isLocalMode && !s.isExternal) return; // 1人用では接続しない(外部参加者は接続する)
@@ -599,12 +644,25 @@
         hideProposeButtonsForExternal();
         connect();
         // 非アクティブ中に接続が落ちていたら、復帰時に再接続を試みる。
-        // (pagehideで退室した場合は stopped のまま再接続しない)
+        // (写真選択等でpagehideが発火した場合に備え、復帰時に再接続する)
         if (!window.__externalLinkVisibilityAdded) {
             window.__externalLinkVisibilityAdded = true;
             document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState !== 'visible' || stopped) return;
-                if (!ws && !reconnectTimer) connect();
+                if (document.visibilityState !== 'visible') return;
+                // 写真選択等でpagehideが発火してstoppedになっていても、
+                // 画面に戻って部屋にいるなら再接続する。
+                if (stopped && state().currentRoomId) {
+                    stopped = false;
+                    reconnectCount = 0;
+                }
+                if (!stopped && !ws && !reconnectTimer) connect();
+            });
+            window.addEventListener('pageshow', () => {
+                if (stopped && state().currentRoomId) {
+                    stopped = false;
+                    reconnectCount = 0;
+                }
+                if (!stopped && !ws && !reconnectTimer) connect();
             });
         }
         // バックグラウンド移行は退室扱い(既存仕様)。外部接続も閉じる。
@@ -622,6 +680,7 @@
     }, 5000);
 
     window.ExternalLink = {
+        ensureConnected: ensureConnected,
         isExternalId: function (id) { return externalIds.has(String(id)); },
         getJoinCode: function () { return joinCode; },
         getJoinCode4: function () { return joinCode4; },

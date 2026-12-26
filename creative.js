@@ -420,10 +420,15 @@
     let pendingCustomMeta = null; // 申請中・読み込み直後のオリジナルマップ
     let loadedCustomMeta = null;  // MapData_custom に入っているデータのメタ
 
-    function uploadCustomMap(base64, author) {
+    function uploadCustomMap(base64, author, retried) {
         const roomId = gameState().currentRoomId;
         if (!roomId) return Promise.reject(new Error('部屋に入っていません。'));
-        return fetch(LINK_BASE + '/room/custom-map?room=' + encodeURIComponent(roomId), {
+        // 載せる条件は「部屋に自分のGRAVITY接続がある」こと。写真選択等で
+        // 接続が落ちていたら、まず再接続してセッションを登録し直す。
+        const ensure = (window.ExternalLink && window.ExternalLink.ensureConnected)
+            ? window.ExternalLink.ensureConnected(6000, !!retried)
+            : Promise.resolve(false);
+        return ensure.then(() => fetch(LINK_BASE + '/room/custom-map?room=' + encodeURIComponent(roomId), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -431,9 +436,18 @@
                 data: base64,
                 author: author || ''
             })
-        }).then((res) => res.json().catch(() => null)).then((data) => {
-            if (!data || !data.ok) throw new Error('マップデータをサーバーへ載せられませんでした。');
-            return data;
+        })).then((res) => res.json().catch(() => null).then((data) => ({ status: res.status, data: data })))
+        .then(({ status, data }) => {
+            if (data && data.ok) return data;
+            const code = (data && data.error) || ('http_' + status);
+            console.warn('custom-map upload failed:', code);
+            // セッションがサーバー側に無い場合は、接続を張り替えて1回だけ再試行
+            if (code === 'not_gravity_member' && !retried) {
+                return uploadCustomMap(base64, author, true);
+            }
+            const err = new Error('マップデータをサーバーへ載せられませんでした。');
+            err.code = code;
+            throw err;
         });
     }
     function fetchCustomMap(meta) {
