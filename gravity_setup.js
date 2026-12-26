@@ -311,8 +311,8 @@ function ensureStartupUI() {
                 <input type="text" id="input-room-id" placeholder="4桁コードを入力">
                 <button id="btn-join-by-id">コードで入室</button>
             </div>
-            <div id="external-join-label" style="font-size:14px; margin-bottom:5px; color:#aaa;">入室コードで参加（アプリ外の人向け）</div>
-            <div class="join-id-group">
+            <div id="external-join-label" style="font-size:14px; margin-bottom:5px; color:#aaa; display:none;">入室コードで参加（アプリ外の人向け）</div>
+            <div class="join-id-group" id="external-join-group" style="display:none;">
                 <input type="text" id="input-external-name" placeholder="名前" maxlength="12" style="flex:0.8;">
                 <input type="text" id="input-join-code" placeholder="4桁コード" maxlength="20" style="text-transform:uppercase;">
                 <button id="btn-join-external">参加</button>
@@ -372,6 +372,18 @@ async function initGravitySetup() {
         Object.values(screens).forEach(s => { if(s) s.classList.remove('active'); });
         if(screens[screenName]) screens[screenName].classList.add('active');
     }
+
+    // アプリ外の人向け入室コード入力(名前+4桁コード+参加)はGRAVITY外でだけ出す。
+    // 旧index内蔵DOMにはexternal-join-groupが無いので、入力欄の親要素で代用する。
+    // 初期状態は非表示にしておき、GRAVITY外と確定した時(showOutsideLobby)だけ表示する。
+    function setExternalJoinVisible(visible) {
+        const label = document.getElementById('external-join-label');
+        if (label) label.style.display = visible ? '' : 'none';
+        const codeInput = document.getElementById('input-join-code');
+        const group = document.getElementById('external-join-group') || (codeInput && codeInput.parentElement);
+        if (group) group.style.display = visible ? '' : 'none';
+    }
+    setExternalJoinVisible(false);
 
     // =========================================
     // GRAVITY外起動時の名前+アイコン画面
@@ -434,6 +446,7 @@ async function initGravitySetup() {
     // 入室コードでの参加とローカルプレイだけを出す。
     function showOutsideLobby() {
         State.isOutside = true;
+        setExternalJoinVisible(true);
         ['gravity-join-group', 'create-btn-container', 'room-list-header', 'room-list'].forEach(id => {
             const el = document.getElementById(id);
             if (el) el.style.display = 'none';
