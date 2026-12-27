@@ -301,6 +301,12 @@
         return info.name || info.user_name || 'Player';
     }
     function isExternalPlayer() { return !!gameState().isExternal; }
+    // ローカルプレイ（クリエイティブを除く）。オリジナルマップは
+    // アップロードせず、その場のデータだけで切り替える。
+    function isLocalPlay() {
+        const s = gameState();
+        return !!s.isLocalMode && !s.isCreative;
+    }
     function log(html) {
         if (typeof window.addLog === 'function') window.addLog(html, 'sys');
     }
@@ -420,6 +426,7 @@
     let currentCustomMeta = null; // {author, hash} 確定済みで今いるオリジナルマップ
     let pendingCustomMeta = null; // 申請中・読み込み直後のオリジナルマップ
     let loadedCustomMeta = null;  // MapData_custom に入っているデータのメタ
+    let customQrLoaded = false;   // この起動でQRを読み込んだか（選択肢の表示条件）
 
     function uploadCustomMap(base64, author, retried) {
         const roomId = gameState().currentRoomId;
@@ -483,6 +490,22 @@
         // 受信側でオリジナルマップ申請が「知らないマップ」として
         // 捨てられないよう、入れ物を先に登録しておく。
         // データが届いたら registerCustomMap が題名などを上書きする。
+        // ただし選択画面では、QRを読み込むまで選択肢に出さない。
+        // 現在オリジナルマップにいる時と申請ポップアップ表示中だけは、
+        // 現在地・申請内容が分かるよう例外的に出す。
+        if (typeof mm.selectorList === 'function' && !mm.__customSelectorWrapped) {
+            mm.__customSelectorWrapped = true;
+            const originalSelectorList = mm.selectorList.bind(mm);
+            mm.selectorList = function () {
+                const list = originalSelectorList();
+                if (this.selectorOptions || customQrLoaded ||
+                    this.currentMapId === 'custom' ||
+                    (this.currentProposal && this.currentProposal.mapId === 'custom')) {
+                    return list;
+                }
+                return list.filter((m) => m.id !== 'custom');
+            };
+        }
         if (window.MapList && !window.MapList.some((m) => m.id === 'custom')) {
             window.MapList.push({
                 id: 'custom',
@@ -558,10 +581,22 @@
                         registerCustomMap(decoded);
                         loadedCustomMeta = meta;
                         pendingCustomMeta = meta;
+                        customQrLoaded = true;
                         // 読み込めたことが分かるよう、サーバーへ載せる前でも
                         // 選択画面をオリジナルマップへ切り替える。
                         selectCustomInSelector();
                         mm.__customSelectOnOpen = true;
+                        if (isLocalPlay()) {
+                            // ローカルプレイでは通信しない。読み込んだ
+                            // データだけで「このマップに変更する」から
+                            // そのまま切り替えられる。
+                            mm.__customPendingUpload = null;
+                            mm.__customUploadPromise = null;
+                            log('<span style="color:#e1bee7;">' +
+                                escapeHtml(decoded.author || 'だれか') +
+                                'のオリジナルマップを読み込みました。「このマップに変更する」で切り替えられます。</span>');
+                            return;
+                        }
                         // サーバーへ載せる処理が失敗しても選択は戻さない。
                         // 写真選択で画面が切り替わった直後は接続が不安定で
                         // 失敗しやすく、選択が戻ると読み込めたか分からなく
@@ -616,6 +651,17 @@
                     alert('先にオリジナルマップを読み込んでください。');
                     return;
                 }
+                if (isLocalPlay()) {
+                    // ローカルではアップロードも接続保証も通らない。
+                    // 手元のデータが無い場合は通信で取りに行かず、
+                    // QRの読み直しを促す。
+                    mm.__customPendingUpload = null;
+                    mm.__customUploadPromise = null;
+                    if (!hasCustomData(pendingCustomMeta || currentCustomMeta)) {
+                        alert('先にオリジナルマップを読み込んでください。');
+                        return;
+                    }
+                }
                 // サーバーへ載せ終わる前に申請されても、完了を待ってから
                 // 申請する（ボタン自体は押せる状態のまま）。
                 if (mm.__customUploadPromise) {
@@ -667,7 +713,8 @@
                 mm.currentProposal.custom = mm.__proposingCustomMeta;
                 // 申請メッセージは既に送られているため、メタ情報だけ追送する。
                 // 受信側はこれでデータ取得を始める（投票自体は通常通り）。
-                if (window.MultiplayerManager) {
+                // ローカルプレイでは追送自体を行わない。
+                if (!isLocalPlay() && window.MultiplayerManager) {
                     window.MultiplayerManager.sendData({
                         type: 'map_custom_meta',
                         custom: mm.__proposingCustomMeta,
