@@ -1800,13 +1800,7 @@
             '<span style="display:block;font-size:11px;line-height:1.3;">フルブロック</span></button>' +
             slopeButtons +
             '</div>' +
-            '<div style="display:flex;gap:8px;margin-top:10px;">' +
-            '<button id="creative-walk-btn" class="creative-dialog-btn" style="flex:1;' +
-            (Creative.fly ? 'opacity:0.55;' : 'outline:3px solid #ffcc00;') + '">🚶 歩行</button>' +
-            '<button id="creative-fly-btn" class="creative-dialog-btn" style="flex:1;' +
-            (Creative.fly ? 'outline:3px solid #ffcc00;' : 'opacity:0.55;') + '">🪽 飛行</button>' +
-            '</div>' +
-            '<button id="creative-spawn-btn" class="creative-dialog-btn" style="margin-top:8px;">🚩 現在地と向きをスポーンにする</button>' +
+            '<button id="creative-spawn-btn" class="creative-dialog-btn" style="margin-top:10px;">🚩 現在地と向きをスポーンにする</button>' +
             '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
         drawPanelBlocks();
         ensureSlotWatch();
@@ -1819,10 +1813,6 @@
                 closeCreativeDialog();
             });
         });
-        const walkBtn = document.getElementById('creative-walk-btn');
-        const flyBtn = document.getElementById('creative-fly-btn');
-        if (walkBtn) walkBtn.addEventListener('click', () => { setFlyMode(false); closeCreativeDialog(); });
-        if (flyBtn) flyBtn.addEventListener('click', () => { setFlyMode(true); closeCreativeDialog(); });
         const spawnBtn = document.getElementById('creative-spawn-btn');
         if (spawnBtn) spawnBtn.addEventListener('click', () => {
             setSpawnHere();
