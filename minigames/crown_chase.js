@@ -264,12 +264,14 @@ window.MinigamePlugins['crown_chase'] = {
         const dy = targetPos.y - player.position.y;
         const horiz = Math.sqrt(dx * dx + dz * dz);
         // 真上・真下に近い時は水平方向が定まらないので前回の向きを保つ
-        if (horiz > 0.5) this._guideYaw = Math.atan2(-dx, -dz);
+        // 矢印テクスチャの先端はローカル+Z方向（キャンバス下向きの矢印を
+        // rotateX(-90度)で床に倒したため）。ヨーは+Z基準で求める
+        if (horiz > 0.5) this._guideYaw = Math.atan2(dx, dz);
         const maxPitch = Math.PI / 2; // 90度（真上・真下まで向く）
         let pitch = Math.atan2(dy, Math.max(horiz, 0.001));
         pitch = Math.max(-maxPitch, Math.min(maxPitch, pitch));
         this.guideArrow.rotation.order = 'YXZ';
-        this.guideArrow.rotation.set(pitch, this._guideYaw || 0, 0);
+        this.guideArrow.rotation.set(-pitch, this._guideYaw || 0, 0); // +Z先端はX回転の負方向で上を向く
     },
 
     createGuideArrow: function() {
@@ -277,7 +279,7 @@ window.MinigamePlugins['crown_chase'] = {
         canvas.width = 128; canvas.height = 128;
         const ctx = canvas.getContext('2d');
         
-        // lookAtした際に正しい方向(奥: -Z軸方向)を指すように、上向きの矢印を描画
+        // 先端がローカル+Z方向になるよう、下向きの矢印を描画（床に倒すと+Zを指す）
         ctx.fillStyle = 'rgba(255, 170, 0, 0.8)';
         ctx.beginPath();
         ctx.moveTo(64, 118); ctx.lineTo(100, 58); ctx.lineTo(76, 58);

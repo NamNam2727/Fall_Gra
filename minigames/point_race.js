@@ -245,12 +245,14 @@ window.MinigamePlugins['point_race'] = {
         const dy = targetPos.y - player.position.y;
         const horiz = Math.sqrt(dx * dx + dz * dz);
         // 真上・真下に近い時は水平方向が定まらないので前回の向きを保つ
-        if (horiz > 0.5) this._guideYaw = Math.atan2(-dx, -dz);
+        // 矢印テクスチャの先端はローカル+Z方向（キャンバス下向きの矢印を
+        // rotateX(-90度)で床に倒したため）。ヨーは+Z基準で求める
+        if (horiz > 0.5) this._guideYaw = Math.atan2(dx, dz);
         const maxPitch = Math.PI / 2; // 90度（真上・真下まで向く）
         let pitch = Math.atan2(dy, Math.max(horiz, 0.001));
         pitch = Math.max(-maxPitch, Math.min(maxPitch, pitch));
         this.guideArrow.rotation.order = 'YXZ';
-        this.guideArrow.rotation.set(pitch, this._guideYaw || 0, 0);
+        this.guideArrow.rotation.set(-pitch, this._guideYaw || 0, 0); // +Z先端はX回転の負方向で上を向く
     },
 
     createGuideArrow: function() {
