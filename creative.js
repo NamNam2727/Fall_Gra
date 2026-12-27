@@ -1484,13 +1484,14 @@
         return '✋';
     }
 
-    // スロットの3D表示。実際に置かれるブロック（フル=半ブロック高、
-    // 坂道=1ブロック高で登り方向へ上がる。world.jsの_slopeCornerUnitsと
-    // 同じ角の高さ）を、キャラクターの背後やや上から見た見え方で
-    // 小さなcanvasに描く。坂道の登り方向はパネルで選んだ絶対方向の
-    // ままで、キャラの向きが変わると見え方が回る。
-    // 向きの約束: currentFacingAngle a の前方ベクトルは (sin a, cos a)
-    // （world.jsの targetRotationY = atan2(moveDirX, moveDirZ)）。
+    // スロット／選択パネルの3D表示。実際に置かれるブロック（フル=
+    // 半ブロック高、坂道=1ブロック高で登り方向へ上がる。world.jsの
+    // _slopeCornerUnitsと同じ角の高さ）を、カメラの向き基準で小さな
+    // canvasに描く。坂道の登り方向はパネルで選んだ絶対方向のままで、
+    // カメラを回すと見え方が回る（キャラの向きには追随しない）。
+    // 向きの約束: カメラ前方ベクトルは (-sin cameraAngle, -cos cameraAngle)
+    // （world.jsの camForward）。投影関数は前方=(sin a, cos a) の a を
+    // 受けるため、a = cameraAngle + PI を渡す。
     // 画面右ベクトルは前方×上 = (-cos a, sin a)。
     const SLOT_SLOPE_VECTORS = {
         east: [1, 0], west: [-1, 0], south: [0, 1], north: [0, -1],
@@ -1498,17 +1499,23 @@
         southeast: [1, 1], southwest: [-1, 1]
     };
     let slotDrawnKey = '';
-    function slotFacingAngle() {
-        const a = window.mainContext ? window.mainContext.currentFacingAngle : 0;
-        return typeof a === 'number' && isFinite(a) ? a : 0;
+    function slotCameraAngle() {
+        const c = window.mainContext ? window.mainContext.cameraAngle : 0;
+        return (typeof c === 'number' && isFinite(c) ? c : 0) + Math.PI;
+    }
+    function slotCameraElev() {
+        // カメラの見上げ/見下ろしも見え方へ反映（上を向くほど低く見る）
+        const pitch = typeof Creative.cameraPitch === 'number' &&
+            isFinite(Creative.cameraPitch) ? Creative.cameraPitch : 0;
+        return Math.max(0.12, Math.min(1.1, 0.62 - pitch * 0.5));
     }
     // ブロック形状を画面座標へ投影した面の一覧を返す（描画と検証で共用）。
     // 座標はブロック幅1を基準にした相対値。uphillは坂道の登り方向の
     // 画面ベクトル（フルブロックではnull）。
-    function slotBlockProjection(tool, slopeDir, facing) {
+    function slotBlockProjection(tool, slopeDir, facing, elev) {
         const fwd = [Math.sin(facing), Math.cos(facing)];
         const right = [-Math.cos(facing), Math.sin(facing)];
-        const elev = 0.62; // 見下ろし角（rad）。背後やや上からの見え方
+        if (typeof elev !== 'number' || !isFinite(elev)) elev = 0.62; // 見下ろし角（rad）
         const project = (x, y, z) => {
             const sx = x * right[0] + z * right[1];
             const depth = x * fwd[0] + z * fwd[1]; // 奥ほど大きい
@@ -1530,7 +1537,7 @@
         const bot = cornerXZ.map(([cx, cz]) =>
             project(cx * 0.5, -0.35, cz * 0.5));
         const faces = [];
-        const addFace = (pts, kind, normal) => {
+        const addFace = (pts, kind, normal, uv) => {
             // 高さ0の辺だけの面（坂道の低い側）は描かない
             let area = 0;
             for (let i = 0; i < pts.length; i++) {
@@ -1539,15 +1546,16 @@
             }
             if (Math.abs(area) < 0.001) return;
             faces.push({
-                pts: pts, kind: kind, normal: normal,
+                pts: pts, kind: kind, normal: normal, uv: uv,
                 depth: pts.reduce((s, p) => s + p.depth, 0) / pts.length
             });
         };
-        addFace(top, 'top', null);
+        addFace(top, 'top', null, [[0, 0], [1, 0], [1, 1], [0, 1]]);
         const sideNormals = [[0, -1], [1, 0], [0, 1], [-1, 0]];
         for (let i = 0; i < 4; i++) {
             const j = (i + 1) % 4;
-            addFace([top[i], top[j], bot[j], bot[i]], 'side', sideNormals[i]);
+            addFace([top[i], top[j], bot[j], bot[i]], 'side', sideNormals[i],
+                [[0, 0], [1, 0], [1, 1], [0, 1]]);
         }
         // 奥の面から描く（凸形状なので重心の奥行き順で足りる）
         faces.sort((a, b) => b.depth - a.depth);
@@ -1563,14 +1571,91 @@
         return { faces: faces, uphill: uphill, fwd: fwd, right: right };
     }
     Creative.slotBlockProjection = slotBlockProjection; // 検証用
-    function drawSlotBlock(canvas) {
+    // 面の四隅（uv順）から任意のuv位置の画面座標を求める（模様用）
+    function facePointAt(face, px, u, v) {
+        const q = face.pts.map(px);
+        const topX = q[0][0] + (q[1][0] - q[0][0]) * u;
+        const topY = q[0][1] + (q[1][1] - q[0][1]) * u;
+        const botX = q[3][0] + (q[2][0] - q[3][0]) * u;
+        const botY = q[3][1] + (q[2][1] - q[3][1]) * u;
+        return [topX + (botX - topX) * v, topY + (botY - topY) * v];
+    }
+    function facePath(ctx, face, px) {
+        ctx.beginPath();
+        face.pts.forEach((p, i) => {
+            const [x, y] = px(p);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+    }
+    // スロット/パネル表示だけのデザイン。上面は地形と同じ緑の市松＋
+    // 草の粒、側面は上端の草の縁＋地層の帯と粒。実地形の見た目や
+    // ブロックの境目には影響しない（輪郭は模様の後に描き直す）。
+    function drawFaceDesign(ctx, face, px, size, tool) {
+        ctx.save();
+        facePath(ctx, face, px);
+        ctx.clip();
+        const poly = (uvs, fill) => {
+            ctx.beginPath();
+            uvs.forEach(([u, v], i) => {
+                const [x, y] = facePointAt(face, px, u, v);
+                if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            ctx.closePath();
+            ctx.fillStyle = fill;
+            ctx.fill();
+        };
+        const dot = (u, v, r, fill) => {
+            const [x, y] = facePointAt(face, px, u, v);
+            ctx.beginPath();
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+            ctx.fillStyle = fill;
+            ctx.fill();
+        };
+        if (face.kind === 'top') {
+            const n = 4;
+            for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+                if ((i + j) % 2 === 0) continue;
+                poly([[i / n, j / n], [(i + 1) / n, j / n],
+                      [(i + 1) / n, (j + 1) / n], [i / n, (j + 1) / n]],
+                     'rgba(255,255,255,0.13)');
+            }
+            // 草の粒（決定的な配置でちらつかせない）
+            for (let i = 0; i < 14; i++) {
+                const u = ((i * 37) % 89) / 89 * 0.9 + 0.05;
+                const v = ((i * 53) % 83) / 83 * 0.9 + 0.05;
+                dot(u, v, size * 0.012,
+                    i % 3 ? 'rgba(200,255,180,0.55)' : 'rgba(20,80,25,0.35)');
+            }
+        } else {
+            // 地層の帯
+            poly([[0, 0.34], [1, 0.34], [1, 0.52], [0, 0.52]],
+                 'rgba(0,0,0,0.10)');
+            poly([[0, 0.72], [1, 0.72], [1, 1], [0, 1]],
+                 'rgba(0,0,0,0.16)');
+            // 上端の草の縁（ギザギザ）
+            const teeth = 8;
+            const fringe = [[0, 0], [1, 0]];
+            for (let i = teeth; i >= 0; i--) {
+                fringe.push([i / teeth, i % 2 ? 0.10 : 0.24]);
+            }
+            poly(fringe, tool === 'slope'
+                ? 'rgba(165,214,167,0.85)' : 'rgba(129,199,132,0.9)');
+            for (let i = 0; i < 10; i++) {
+                const u = ((i * 41) % 79) / 79 * 0.92 + 0.04;
+                const v = 0.3 + ((i * 29) % 61) / 61 * 0.62;
+                dot(u, v, size * 0.011, 'rgba(0,0,0,0.20)');
+            }
+        }
+        ctx.restore();
+    }
+    function drawBlockCanvas(canvas, tool, slopeDir) {
         if (!canvas || !canvas.getContext) return;
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         const size = canvas.width;
         const proj = slotBlockProjection(
-            Creative.tool, Creative.slopeDir, slotFacingAngle());
-        // 全ての点を収める倍率と中心を求める
+            tool, slopeDir, slotCameraAngle(), slotCameraElev());
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
         proj.faces.forEach((face) => face.pts.forEach((p) => {
             minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
@@ -1586,30 +1671,25 @@
         proj.faces.forEach((face) => {
             let fill;
             if (face.kind === 'top') {
-                fill = Creative.tool === 'slope' ? '#81c784' : '#4caf50';
+                fill = tool === 'slope' ? '#81c784' : '#4caf50';
             } else {
-                // 画面右・手前を向く面ほど明るくして立体感を出す
                 const n = face.normal;
                 const lit = (n[0] * proj.right[0] + n[1] * proj.right[1]) * 0.5 -
                     (n[0] * proj.fwd[0] + n[1] * proj.fwd[1]) * 0.5;
-                const base = Creative.tool === 'slope' ? [104, 159, 56] : [56, 142, 60];
+                const base = tool === 'slope' ? [104, 159, 56] : [56, 142, 60];
                 const k = 0.72 + 0.28 * Math.max(-1, Math.min(1, lit));
                 fill = 'rgb(' + base.map((v) => Math.round(v * k)).join(',') + ')';
             }
-            ctx.beginPath();
-            face.pts.forEach((p, i) => {
-                const [x, y] = px(p);
-                if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-            });
-            ctx.closePath();
+            facePath(ctx, face, px);
             ctx.fillStyle = fill;
             ctx.fill();
+            drawFaceDesign(ctx, face, px, size, tool);
+            facePath(ctx, face, px);
             ctx.strokeStyle = 'rgba(27,94,32,0.85)';
             ctx.lineWidth = Math.max(1, size / 56);
             ctx.stroke();
         });
         if (proj.uphill) {
-            // 登り方向の矢印を坂面に重ねる
             const [x1, y1] = px(proj.uphill.from);
             const [x2, y2] = px(proj.uphill.to);
             const ang = Math.atan2(y2 - y1, x2 - x1);
@@ -1626,24 +1706,37 @@
             ctx.lineCap = 'round';
             ctx.stroke();
         }
+    }
+    function drawSlotBlock(canvas) {
+        drawBlockCanvas(canvas, Creative.tool, Creative.slopeDir);
         slotDrawnKey = slotStateKey();
+    }
+    function drawPanelBlocks() {
+        document.querySelectorAll('.creative-tool-canvas').forEach((canvas) => {
+            drawBlockCanvas(canvas, canvas.getAttribute('data-tool'),
+                canvas.getAttribute('data-dir'));
+        });
     }
     function slotStateKey() {
         // 向きは約1度刻みで見る。変わった時だけ描き直す
         return Creative.tool + '|' + Creative.slopeDir + '|' +
-            Math.round(slotFacingAngle() * 57.3);
+            Math.round(slotCameraAngle() * 57.3) + '|' +
+            Math.round(slotCameraElev() * 57.3);
     }
-    // キャラの向きが変わったらスロットの坂の見え方も追随させる。
+    // カメラの向きが変わったらスロットと選択パネルの見え方も追随させる。
     // 80ms間隔で状態キーだけ比べ、変わった時だけ小さなcanvasを描き直す。
     function ensureSlotWatch() {
         if (window.__creativeSlotWatch) return;
         window.__creativeSlotWatch = setInterval(() => {
             if (!isCreative()) return;
-            if (Creative.tool !== 'full' && Creative.tool !== 'slope') return;
             if (slotStateKey() === slotDrawnKey) return;
             const canvas = document.getElementById('creative-slot-canvas');
-            if (canvas) drawSlotBlock(canvas);
-            else refreshSlotUI();
+            if (canvas) drawBlockCanvas(canvas, Creative.tool, Creative.slopeDir);
+            else if (Creative.tool === 'full' || Creative.tool === 'slope') {
+                refreshSlotUI();
+            }
+            drawPanelBlocks();
+            slotDrawnKey = slotStateKey();
         }, 80);
     }
     function refreshSlotUI() {
@@ -1678,16 +1771,23 @@
     }
 
     function showToolPanel() {
+        const blockCanvas = (tool, dir) =>
+            '<canvas class="creative-tool-canvas" data-tool="' + tool + '"' +
+            (dir ? ' data-dir="' + dir + '"' : '') +
+            ' width="112" height="112" ' +
+            'style="width:52px;height:52px;pointer-events:none;"></canvas>';
         const slopeButtons = SLOPE_DIRS.map((dir) =>
             '<button class="creative-tool-btn" data-tool="slope" data-dir="' + dir + '">' +
-            SLOPE_ARROWS[dir] + '<br><span style="font-size:11px;">坂道・' + SLOPE_LABELS[dir] + '</span></button>'
+            blockCanvas('slope', dir) +
+            '<br><span style="font-size:11px;">坂道・' + SLOPE_LABELS[dir] + '</span></button>'
         ).join('');
         showCreativeDialog(
             '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">道具を選ぶ</div>' +
             '<div class="creative-tool-grid">' +
             '<button class="creative-tool-btn" data-tool="empty">✋<br><span style="font-size:11px;">空（テストプレイ）</span></button>' +
             '<button class="creative-tool-btn" data-tool="delete">🧹<br><span style="font-size:11px;">削除</span></button>' +
-            '<button class="creative-tool-btn" data-tool="full">🧱<br><span style="font-size:11px;">フルブロック</span></button>' +
+            '<button class="creative-tool-btn" data-tool="full">' + blockCanvas('full') +
+            '<br><span style="font-size:11px;">フルブロック</span></button>' +
             slopeButtons +
             '</div>' +
             '<div style="display:flex;gap:8px;margin-top:12px;">' +
@@ -1696,6 +1796,8 @@
             '</div>' +
             '<button id="creative-spawn-btn" class="creative-dialog-btn" style="margin-top:8px;">🚩 現在地と向きをスポーンにする</button>' +
             '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
+        drawPanelBlocks();
+        ensureSlotWatch();
         document.querySelectorAll('.creative-tool-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
                 Creative.tool = btn.getAttribute('data-tool');
