@@ -1922,7 +1922,7 @@
 
     // カメラモード: ドラッグでカメラ角度（左右・上下）とプレイヤーの向きを制御。
     // 短いタップは面タップ設置/削除に譲り、ドラッグが始まったらジョイスティック側の
-    // 移動入力を止める（captureでmoveを止めるのでmoveVectorは0のまま）。
+    // 移動入力を止める（ドラッグ開始時にmoveVectorを消し、captureで以降のmoveを止める）。
     const CAM_DRAG_SENS_X = 0.005;  // rad/px（横ドラッグ約360pxで約103度）
     const CAM_DRAG_SENS_Y = 0.004;  // rad/px（縦ドラッグ）
     const CAM_PITCH_MAX = 0.7;      // 見上げ/見下ろしの上限（従来⇧⇩と同じ）
@@ -1946,7 +1946,18 @@
         const onMove = (x, y, id, e) => {
             if (!drag || drag.id !== id || drag.cancelled) return;
             if (!drag.dragging &&
-                Math.hypot(x - drag.startX, y - drag.startY) <= TAP_MAX_DIST) return;
+                Math.hypot(x - drag.startX, y - drag.startY) <= TAP_MAX_DIST) {
+                // 判定待ちの間も最終位置を更新し、ドラッグ開始時に
+                // 溜まった移動量でカメラが跳ねないようにする
+                drag.lastX = x; drag.lastY = y;
+                return;
+            }
+            if (!drag.dragging) {
+                // 判定待ちの間にジョイスティックへ入った移動入力を消す。
+                // 消さないと、captureでtouchmoveを止めた後もその入力が
+                // 凍結したまま残り、カメラドラッグ中に歩き続けてしまう
+                if (window.moveVector) window.moveVector.set(0, 0);
+            }
             drag.dragging = true;
             const jb = document.getElementById('joystick-base');
             if (jb) jb.style.display = 'none';
