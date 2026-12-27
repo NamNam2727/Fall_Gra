@@ -550,6 +550,15 @@
             const originalOpenSelector = mm.openSelector.bind(mm);
             mm.openSelector = function (options) {
                 originalOpenSelector(options);
+                // QR読み込みボタンは通常のマップ変更選択専用。クリエイティブの
+                // 既存マップ読み込み（options付き）では出さない。出すと、選んだ
+                // QRがクリエイティブへ反映されず、部屋へのアップロードだけが
+                // 走ってしまう。
+                const loadBtn = document.getElementById('map-load-custom-btn');
+                if (loadBtn) {
+                    loadBtn.style.display = (!options && !isExternalPlayer() &&
+                        !gameState().isCreative) ? '' : 'none';
+                }
                 if (!options && mm.__customSelectOnOpen && pendingCustomMeta) {
                     mm.__customSelectOnOpen = false;
                     selectCustomInSelector();
@@ -573,7 +582,7 @@
             }
             if (isExternalPlayer()) btn.style.display = 'none';
             btn.addEventListener('click', () => {
-                if (isExternalPlayer()) return;
+                if (isExternalPlayer() || mm.selectorOptions || gameState().isCreative) return;
                 pickQrFile((decoded) => {
                     try {
                         const base64 = bytesToBase64(encodeMap(decoded));
@@ -639,6 +648,21 @@
             if (mm.__customPrevMapId) {
                 mm.currentMapId = mm.__customPrevMapId;
                 mm.__customPrevMapId = null;
+            }
+            // 選択画面を開いたまま他人の申請ポップアップが出ていた場合、
+            // listIndexは申請マップを指したままになる。申請が終わると
+            // オリジナルマップは選択肢から隠れるため、そのままでは
+            // 隠れたはずの選択肢が表示・申請できてしまう。現在地へ戻す。
+            const mapWindowEl = document.getElementById('map-window');
+            if (mapWindowEl && mapWindowEl.style.display === 'flex' && !mm.selectorOptions) {
+                const list = (typeof mm.selectorList === 'function')
+                    ? mm.selectorList() : (window.MapList || []);
+                const pointed = window.MapList && window.MapList[mm.listIndex];
+                if (!pointed || !list.some((m) => m.id === pointed.id)) {
+                    const idx = list.findIndex((m) => m.id === mm.currentMapId);
+                    mm.listIndex = idx >= 0 ? idx : 0;
+                    mm.renderCurrentMap();
+                }
             }
         };
 
@@ -1985,13 +2009,28 @@
         };
         const active = () => isCreative() && Creative.controlMode === 'camera';
         const onDown = (x, y, target, id) => {
-            if (!active() || isUiTarget(target)) return;
+            if (!isCreative() || isUiTarget(target)) return;
             if (drag) { drag.cancelled = true; return; } // 複数指は無効
             drag = { id: id, startX: x, startY: y, lastX: x, lastY: y,
-                     dragging: false, cancelled: false };
+                     dragging: false, cancelled: false,
+                     modeAtDown: Creative.controlMode };
         };
         const onMove = (x, y, id, e) => {
-            if (!drag || drag.id !== id || drag.cancelled) return;
+            if (!drag || drag.id !== id) return;
+            // 指を付けたままモード切替した場合と、カメラドラッグ中に
+            // 2本目が触れて無効化された場合は、指を離すまでジョイス
+            // ティック入力を止める。止めないと、切替先のモードでも
+            // 前のドラッグがカメラ回転／歩行として残ってしまう。
+            if (drag.modeAtDown !== Creative.controlMode ||
+                (drag.cancelled && drag.modeAtDown === 'camera')) {
+                if (window.moveVector) window.moveVector.set(0, 0);
+                const jb0 = document.getElementById('joystick-base');
+                if (jb0) jb0.style.display = 'none';
+                if (e) { e.stopPropagation(); if (e.cancelable) e.preventDefault(); }
+                drag.lastX = x; drag.lastY = y;
+                return;
+            }
+            if (drag.cancelled || !active()) return;
             if (!drag.dragging &&
                 Math.hypot(x - drag.startX, y - drag.startY) <= TAP_MAX_DIST) {
                 // 判定待ちの間も最終位置を更新し、ドラッグ開始時に
@@ -2033,12 +2072,14 @@
             }
         }, { capture: true, passive: false });
         document.addEventListener('touchend', (e) => {
-            const t = e.changedTouches[0];
-            if (t) onUp(t.identifier);
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                onUp(e.changedTouches[i].identifier);
+            }
         }, { capture: true, passive: true });
         document.addEventListener('touchcancel', (e) => {
-            const t = e.changedTouches[0];
-            if (t) onUp(t.identifier);
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                onUp(e.changedTouches[i].identifier);
+            }
         }, { capture: true, passive: true });
         document.addEventListener('mousedown', (e) =>
             onDown(e.clientX, e.clientY, e.target, 'mouse'), { capture: true });
