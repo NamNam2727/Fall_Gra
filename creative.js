@@ -1970,23 +1970,48 @@
         refreshSlotUI();
     }
 
-    // カメラ角度: 通常カメラの後に上下の見上げ・見下ろしを足す
+    // カメラ角度: 通常カメラの後に、プレイヤーを中心にカメラを上下へ
+    // 回り込ませて見上げ・見下ろしを作る。注視点は常にプレイヤーなので
+    // キャラクターは画面中央に収まる。
+    // 注意: カメラ位置は次フレームのlerpの起点になるため、前フレームで
+    // 足した分を先に差し引いてから通常カメラを回す。差し引かないと
+    // 毎フレームの変更が蓄積し、カメラが際限なく離れてしまう。
+    const CAM_DIST_MAX = 34; // プレイヤーからのカメラ距離の上限（通常約28）
     function wrapCameraPitch() {
         if (window.__creativeCameraWrapped) return;
         if (typeof window.updateCamera !== 'function') return;
         window.__creativeCameraWrapped = true;
         const original = window.updateCamera;
+        let lastDelta = null; // 前フレームで足したカメラ位置のずれ
         window.updateCamera = function (instant, delta, ctx) {
-            original(instant, delta, ctx);
-            if (!isCreative() || !Creative.cameraPitch) return;
             const context = ctx || window.mainContext;
+            if (lastDelta && context && context.camera) {
+                context.camera.position.sub(lastDelta);
+                lastDelta = null;
+            }
+            original(instant, delta, ctx);
+            if (!isCreative()) return;
             if (!context || !context.camera || !context.player) return;
+            if (typeof THREE === 'undefined') return;
             const cam = context.camera;
             const target = context.player.position.clone();
             target.y += 1.0;
-            const dist = cam.position.distanceTo(target);
-            cam.position.y -= Math.sin(Creative.cameraPitch) * dist * 0.55;
-            target.y += Math.sin(Creative.cameraPitch) * dist * 0.55;
+            const offset = cam.position.clone().sub(target);
+            const dist = offset.length();
+            if (!dist) return;
+            // 距離上限: 離れすぎたら上限まで引き戻す
+            if (dist > CAM_DIST_MAX) offset.multiplyScalar(CAM_DIST_MAX / dist);
+            // プレイヤー中心に上下へ回り込む（距離は変えない）
+            if (Creative.cameraPitch) {
+                const right = new THREE.Vector3(offset.z, 0, -offset.x);
+                if (right.lengthSq() > 0.0001) {
+                    right.normalize();
+                    offset.applyAxisAngle(right, Creative.cameraPitch);
+                }
+            }
+            const newPos = target.clone().add(offset);
+            lastDelta = newPos.clone().sub(cam.position);
+            cam.position.copy(newPos);
             cam.lookAt(target);
         };
     }
@@ -1995,7 +2020,7 @@
     // 短いタップは面タップ設置/削除に譲り、ドラッグが始まったらジョイスティック側の
     // 移動入力を止める（ドラッグ開始時にmoveVectorを消し、captureで以降のmoveを止める）。
     const CAM_DRAG_SENS_X = 0.005;  // rad/px（横ドラッグ約360pxで約103度）
-    const CAM_DRAG_SENS_Y = 0.004;  // rad/px（縦ドラッグ）
+    const CAM_DRAG_SENS_Y = 0.002;  // rad/px（縦ドラッグ。過敏だったため半分に）
     const CAM_PITCH_MAX = 0.7;      // 見上げ/見下ろしの上限（従来⇧⇩と同じ）
     function setupCameraDrag() {
         if (window.__creativeCameraDragBound) return;
@@ -2096,6 +2121,10 @@
         if (window.__creativeFaceTapBound) return;
         window.__creativeFaceTapBound = true;
         let startInfo = null;
+        // タッチの後にブラウザが合成するmousedown/mouseupを無視する期限。
+        // 無視しないと、タッチで置いた直後に合成マウスでもう1個置かれ、
+        // 1タップで複数のブロックが積み上がってしまう。
+        let ignoreMouseUntil = 0;
         const isUiTarget = (target) => {
             return !!(target && typeof target.closest === 'function' &&
                 target.closest('#creative-ui,#creative-camera-ui,#creative-dialog,' +
@@ -2136,16 +2165,24 @@
             }
         }, { passive: true });
         document.addEventListener('touchend', (e) => {
+            ignoreMouseUntil = Date.now() + 800;
             const t = e.changedTouches[0];
             if (t) onUp(t.clientX, t.clientY, t.identifier);
         }, { passive: true });
         document.addEventListener('touchcancel', (e) => {
+            ignoreMouseUntil = Date.now() + 800;
             const t = e.changedTouches[0];
             if (t) onCancel(t.identifier);
         }, { passive: true });
-        document.addEventListener('mousedown', (e) => onDown(e.clientX, e.clientY, e.target, 'mouse'));
+        document.addEventListener('mousedown', (e) => {
+            if (Date.now() < ignoreMouseUntil) return; // 合成マウス
+            onDown(e.clientX, e.clientY, e.target, 'mouse');
+        });
         document.addEventListener('mousemove', (e) => onMove(e.clientX, e.clientY, 'mouse'));
-        document.addEventListener('mouseup', (e) => onUp(e.clientX, e.clientY, 'mouse'));
+        document.addEventListener('mouseup', (e) => {
+            if (Date.now() < ignoreMouseUntil) return; // 合成マウス
+            onUp(e.clientX, e.clientY, 'mouse');
+        });
     }
 
     function applyFaceTap(clientX, clientY) {
