@@ -235,7 +235,7 @@ window.MinigamePlugins['point_race'] = {
 
 
     // 矢印ガイドを目標へ向ける。水平方向だけでなく高低差も傾きに反映する。
-    // 目標が上なら矢印の先が上向き、下なら下向きになる（傾き上限±60度）。
+    // 目標が上なら矢印の先が上向き、下なら下向きになる（傾き上限±90度）。
     updateGuideArrow: function(targetPos) {
         if (!this.guideArrow || !targetPos) return;
         this.guideArrow.visible = true;
@@ -246,7 +246,7 @@ window.MinigamePlugins['point_race'] = {
         const horiz = Math.sqrt(dx * dx + dz * dz);
         // 真上・真下に近い時は水平方向が定まらないので前回の向きを保つ
         if (horiz > 0.5) this._guideYaw = Math.atan2(-dx, -dz);
-        const maxPitch = Math.PI / 3; // 60度
+        const maxPitch = Math.PI / 2; // 90度（真上・真下まで向く）
         let pitch = Math.atan2(dy, Math.max(horiz, 0.001));
         pitch = Math.max(-maxPitch, Math.min(maxPitch, pitch));
         this.guideArrow.rotation.order = 'YXZ';
@@ -270,7 +270,7 @@ window.MinigamePlugins['point_race'] = {
         const geo = new THREE.PlaneGeometry(4, 4);
         geo.rotateX(-Math.PI / 2); 
         
-        const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false });
+        const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false, side: THREE.DoubleSide });
         this.guideArrow = new THREE.Mesh(geo, mat);
         this.guideArrow.visible = false;
         
