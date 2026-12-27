@@ -1748,7 +1748,7 @@
         const isBlock = Creative.tool === 'full' || Creative.tool === 'slope';
         slot.innerHTML = (isBlock
             ? '<canvas id="creative-slot-canvas" width="112" height="112" ' +
-              'style="width:52px;height:52px;pointer-events:none;"></canvas>'
+              'style="display:block;margin:0 auto;width:52px;height:52px;pointer-events:none;"></canvas>'
             : '<span style="font-size:28px;">' + toolLabel() + '</span>') +
             '<div style="position:absolute;bottom:-6px;right:-6px;font-size:15px;">' +
             (Creative.fly ? '🪽' : '🚶') + '</div>';
@@ -1775,7 +1775,7 @@
             '<canvas class="creative-tool-canvas" data-tool="' + tool + '"' +
             (dir ? ' data-dir="' + dir + '"' : '') +
             ' width="112" height="112" ' +
-            'style="width:52px;height:52px;pointer-events:none;"></canvas>';
+            'style="display:block;margin:0 auto;width:52px;height:52px;pointer-events:none;"></canvas>';
         const slopeButtons = SLOPE_DIRS.map((dir) =>
             '<button class="creative-tool-btn" data-tool="slope" data-dir="' + dir + '">' +
             blockCanvas('slope', dir) +
@@ -2167,7 +2167,7 @@
             '.creative-dialog-btn.secondary{background:#444;}' +
             '.creative-dialog-btn:disabled{opacity:0.45;}' +
             '.creative-tool-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}' +
-            '.creative-tool-btn{padding:12px 4px;background:#2a2a35;color:white;font-size:24px;' +
+            '.creative-tool-btn{text-align:center;padding:12px 4px;background:#2a2a35;color:white;font-size:24px;' +
             'border:2px solid #555;border-radius:10px;cursor:pointer;}' +
             '.creative-tool-btn:active{background:#4a4020;border-color:#ffcc00;}' +
             'body.creative-mode #minigame-btn,body.creative-mode #map-change-btn,body.creative-mode #how-to-play-btn{display:none !important;}';
