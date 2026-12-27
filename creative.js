@@ -1454,14 +1454,16 @@
         if (!overlay) {
             overlay = document.createElement('div');
             overlay.id = 'creative-dialog';
+            const topExclusion = window.innerHeight >= 812 ? 98 : 74;
             overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;' +
                 'background:rgba(0,0,0,0.7);display:flex;justify-content:center;align-items:center;' +
+                'box-sizing:border-box;padding:' + (topExclusion + 8) + 'px 0 8px;' +
                 'z-index:5000;pointer-events:auto;font-family:sans-serif;';
             document.body.appendChild(overlay);
         }
-        overlay.innerHTML = '<div style="width:90%;max-width:420px;max-height:88%;overflow-y:auto;' +
+        overlay.innerHTML = '<div style="width:90%;max-width:420px;max-height:100%;overflow-y:auto;' +
             'background:rgba(20,20,30,0.97);border:3px solid #ffcc00;border-radius:12px;' +
-            'padding:16px;color:white;box-sizing:border-box;">' + html + '</div>';
+            'padding:12px 16px;color:white;box-sizing:border-box;">' + html + '</div>';
         overlay.style.display = 'flex';
         overlay.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: false });
         overlay.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -1768,6 +1770,14 @@
             window.setVerticalVelocity(0);
         }
         refreshSlotUI();
+        refreshFlyBtn();
+    }
+    // 右上の歩行/飛行切り替えボタンの表示を現在のモードに合わせる
+    function refreshFlyBtn() {
+        const btn = document.getElementById('creative-fly-mode-btn');
+        if (!btn) return;
+        btn.textContent = Creative.fly ? '🪽 飛行モード' : '👣 歩行モード';
+        btn.style.borderColor = Creative.fly ? '#4fc3f7' : 'rgba(255,204,0,0.9)';
     }
 
     function showToolPanel() {
@@ -1775,24 +1785,26 @@
             '<canvas class="creative-tool-canvas" data-tool="' + tool + '"' +
             (dir ? ' data-dir="' + dir + '"' : '') +
             ' width="112" height="112" ' +
-            'style="display:block;margin:0 auto;width:52px;height:52px;pointer-events:none;"></canvas>';
+            'style="display:block;margin:0 auto;width:44px;height:44px;pointer-events:none;"></canvas>';
         const slopeButtons = SLOPE_DIRS.map((dir) =>
             '<button class="creative-tool-btn" data-tool="slope" data-dir="' + dir + '">' +
             blockCanvas('slope', dir) +
-            '<br><span style="font-size:11px;">坂道・' + SLOPE_LABELS[dir] + '</span></button>'
+            '<span style="display:block;font-size:11px;line-height:1.3;">坂道・' + SLOPE_LABELS[dir] + '</span></button>'
         ).join('');
         showCreativeDialog(
-            '<div style="font-size:16px;font-weight:bold;margin-bottom:10px;">道具を選ぶ</div>' +
+            '<div style="font-size:16px;font-weight:bold;margin-bottom:8px;">道具を選ぶ</div>' +
             '<div class="creative-tool-grid">' +
-            '<button class="creative-tool-btn" data-tool="empty">✋<br><span style="font-size:11px;">空（テストプレイ）</span></button>' +
-            '<button class="creative-tool-btn" data-tool="delete">🧹<br><span style="font-size:11px;">削除</span></button>' +
+            '<button class="creative-tool-btn" data-tool="empty"><span style="display:block;font-size:30px;line-height:44px;">✋</span><span style="display:block;font-size:11px;line-height:1.3;">空（テストプレイ）</span></button>' +
+            '<button class="creative-tool-btn" data-tool="delete"><span style="display:block;font-size:30px;line-height:44px;">🧹</span><span style="display:block;font-size:11px;line-height:1.3;">削除</span></button>' +
             '<button class="creative-tool-btn" data-tool="full">' + blockCanvas('full') +
-            '<br><span style="font-size:11px;">フルブロック</span></button>' +
+            '<span style="display:block;font-size:11px;line-height:1.3;">フルブロック</span></button>' +
             slopeButtons +
             '</div>' +
-            '<div style="display:flex;gap:8px;margin-top:12px;">' +
-            '<button id="creative-walk-btn" class="creative-dialog-btn" style="flex:1;">🚶 歩行</button>' +
-            '<button id="creative-fly-btn" class="creative-dialog-btn" style="flex:1;">🪽 飛行</button>' +
+            '<div style="display:flex;gap:8px;margin-top:10px;">' +
+            '<button id="creative-walk-btn" class="creative-dialog-btn" style="flex:1;' +
+            (Creative.fly ? 'opacity:0.55;' : 'outline:3px solid #ffcc00;') + '">🚶 歩行</button>' +
+            '<button id="creative-fly-btn" class="creative-dialog-btn" style="flex:1;' +
+            (Creative.fly ? 'outline:3px solid #ffcc00;' : 'opacity:0.55;') + '">🪽 飛行</button>' +
             '</div>' +
             '<button id="creative-spawn-btn" class="creative-dialog-btn" style="margin-top:8px;">🚩 現在地と向きをスポーンにする</button>' +
             '<button id="creative-dialog-close" class="creative-dialog-btn secondary" style="margin-top:8px;">閉じる</button>');
@@ -2166,8 +2178,8 @@
             'box-shadow:0 4px 10px rgba(0,0,0,0.4);}' +
             '.creative-dialog-btn.secondary{background:#444;}' +
             '.creative-dialog-btn:disabled{opacity:0.45;}' +
-            '.creative-tool-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}' +
-            '.creative-tool-btn{text-align:center;padding:12px 4px;background:#2a2a35;color:white;font-size:24px;' +
+            '.creative-tool-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;}' +
+            '.creative-tool-btn{text-align:center;padding:6px 4px;background:#2a2a35;color:white;font-size:24px;' +
             'border:2px solid #555;border-radius:10px;cursor:pointer;}' +
             '.creative-tool-btn:active{background:#4a4020;border-color:#ffcc00;}' +
             'body.creative-mode #minigame-btn,body.creative-mode #map-change-btn,body.creative-mode #how-to-play-btn{display:none !important;}';
@@ -2208,6 +2220,8 @@
             'z-index:200;pointer-events:auto;display:flex;flex-direction:column;gap:6px;';
         camPanel.innerHTML =
             '<button id="creative-control-mode-btn" class="creative-menu-btn" ' +
+            'style="font-size:14px;padding:10px 14px;"></button>' +
+            '<button id="creative-fly-mode-btn" class="creative-menu-btn" ' +
             'style="font-size:14px;padding:10px 14px;"></button>';
         uiLayer.appendChild(camPanel);
         camPanel.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: false });
@@ -2219,6 +2233,13 @@
             modeBtn.style.borderColor = cam ? '#4fc3f7' : 'rgba(255,204,0,0.9)';
         };
         refreshModeBtn();
+        refreshFlyBtn();
+        document.getElementById('creative-fly-mode-btn').addEventListener('click', () => {
+            setFlyMode(!Creative.fly);
+            log(Creative.fly
+                ? '<span style="color:#aee7ff;">🪽 飛行モード: 上下ボタンで高さを変えられます。</span>'
+                : '<span style="color:#ffe9a8;">👣 歩行モード: 地面を歩いて確かめられます。</span>');
+        });
         modeBtn.addEventListener('click', () => {
             Creative.controlMode = Creative.controlMode === 'camera' ? 'move' : 'camera';
             refreshModeBtn();
