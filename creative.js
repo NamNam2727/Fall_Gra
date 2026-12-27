@@ -8,7 +8,7 @@
 //    読み込みボタンからフラット（縦×横入力・厚さ1ブロック・初期30×30）
 //    かQRマップ読み込みを選ぶ。
 //  - アイテムスロットをタップすると選択パネル（削除／フル／坂道8方向／
-//    歩行・飛行切り替え／空＝テストプレイ／スポーン＝現在地と向き）。
+//    空＝テストプレイ／スポーン＝現在地と向き。歩行・飛行は右上ボタン）。
 //    ブロックの面タップで適用。右上のボタンでカメラ/移動モード切替。
 //    カメラモードではドラッグでカメラ角度（上下含む）と向きを制御。
 //    補助機能（元に戻す・範囲塗り・対称）は入れない。
@@ -1714,6 +1714,10 @@
         slotDrawnKey = slotStateKey();
     }
     function drawPanelBlocks() {
+        // ダイアログを閉じても中身のcanvasはDOMに残る。閉じている間は
+        // 見えない9枚をカメラ回転のたびに描き直さない。
+        const overlay = document.getElementById('creative-dialog');
+        if (!overlay || overlay.style.display === 'none') return;
         document.querySelectorAll('.creative-tool-canvas').forEach((canvas) => {
             drawBlockCanvas(canvas, canvas.getAttribute('data-tool'),
                 canvas.getAttribute('data-dir'));
@@ -2172,7 +2176,13 @@
             '.creative-tool-btn{text-align:center;padding:6px 4px;background:#2a2a35;color:white;font-size:24px;' +
             'border:2px solid #555;border-radius:10px;cursor:pointer;}' +
             '.creative-tool-btn:active{background:#4a4020;border-color:#ffcc00;}' +
-            'body.creative-mode #minigame-btn,body.creative-mode #map-change-btn,body.creative-mode #how-to-play-btn{display:none !important;}';
+            'body.creative-mode #minigame-btn,body.creative-mode #map-change-btn,body.creative-mode #how-to-play-btn{display:none !important;}' +
+            // 効果音ボタンは通常位置だと左上の容量ゲージ＋メニューに
+            // 完全に隠れて押せないため、クリエイティブ中だけその下へ逃がす
+            'body.creative-mode #sfx-btn{top:206px !important;}' +
+            'body.creative-mode #sfx-panel{top:256px !important;}' +
+            '@media (min-height:812px){body.creative-mode #sfx-btn{top:230px !important;}' +
+            'body.creative-mode #sfx-panel{top:280px !important;}}';
         document.head.appendChild(style);
         document.body.classList.add('creative-mode');
 
@@ -2407,12 +2417,17 @@
         let startInfo = null;
         // タッチの後にブラウザが合成するmousedown/mouseupを無視する期限。
         // 無視しないと、タッチで置いた直後に合成マウスでもう1個置かれ、
-        // 1タップで複数のブロックが積み上がってしまう。
+        // 1タップで複数のブロックが積み上がってしまう。ただし無視は
+        // 面タップ候補（UI以外から始まったタッチ）の直後だけに絞る。
+        // UIのタッチまで含めると、その直後の本物のマウスクリック
+        // （マウス併用時）まで800ms殺してしまうため。
         let ignoreMouseUntil = 0;
+        const touchCandidateIds = new Set();
         const isUiTarget = (target) => {
             return !!(target && typeof target.closest === 'function' &&
                 target.closest('#creative-ui,#creative-camera-ui,#creative-dialog,' +
-                    '#item-slot,#jump-btn,#bottomUIContainer,#member-window,#map-window'));
+                    '#item-slot,#jump-btn,#bottomUIContainer,#member-window,#map-window,' +
+                    '#member-btn,#sfx-btn,#sfx-panel,button,input,textarea,select,a'));
         };
         const onDown = (x, y, target, id) => {
             if (!isCreative() || Creative.tool === 'empty') return;
@@ -2438,7 +2453,19 @@
         const onCancel = (id) => {
             if (startInfo && startInfo.id === id) startInfo = null;
         };
+        const noteTouchEnd = (e) => {
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                if (touchCandidateIds.delete(e.changedTouches[i].identifier)) {
+                    ignoreMouseUntil = Date.now() + 800;
+                }
+            }
+        };
         document.addEventListener('touchstart', (e) => {
+            if (isCreative() && Creative.tool !== 'empty' && !isUiTarget(e.target)) {
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    touchCandidateIds.add(e.changedTouches[i].identifier);
+                }
+            }
             const t = e.changedTouches[0];
             if (t) onDown(t.clientX, t.clientY, e.target, t.identifier);
         }, { passive: true });
@@ -2449,12 +2476,12 @@
             }
         }, { passive: true });
         document.addEventListener('touchend', (e) => {
-            ignoreMouseUntil = Date.now() + 800;
+            noteTouchEnd(e);
             const t = e.changedTouches[0];
             if (t) onUp(t.clientX, t.clientY, t.identifier);
         }, { passive: true });
         document.addEventListener('touchcancel', (e) => {
-            ignoreMouseUntil = Date.now() + 800;
+            noteTouchEnd(e);
             const t = e.changedTouches[0];
             if (t) onCancel(t.identifier);
         }, { passive: true });
