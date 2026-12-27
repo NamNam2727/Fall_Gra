@@ -252,6 +252,26 @@ window.MinigamePlugins['crown_chase'] = {
         if (typeof scene !== 'undefined') scene.add(this.dropCrownSprite);
     },
 
+
+    // 矢印ガイドを目標へ向ける。水平方向だけでなく高低差も傾きに反映する。
+    // 目標が上なら矢印の先が上向き、下なら下向きになる（傾き上限±60度）。
+    updateGuideArrow: function(targetPos) {
+        if (!this.guideArrow || !targetPos) return;
+        this.guideArrow.visible = true;
+        this.guideArrow.position.set(player.position.x, player.position.y + 0.2, player.position.z);
+        const dx = targetPos.x - player.position.x;
+        const dz = targetPos.z - player.position.z;
+        const dy = targetPos.y - player.position.y;
+        const horiz = Math.sqrt(dx * dx + dz * dz);
+        // 真上・真下に近い時は水平方向が定まらないので前回の向きを保つ
+        if (horiz > 0.5) this._guideYaw = Math.atan2(-dx, -dz);
+        const maxPitch = Math.PI / 3; // 60度
+        let pitch = Math.atan2(dy, Math.max(horiz, 0.001));
+        pitch = Math.max(-maxPitch, Math.min(maxPitch, pitch));
+        this.guideArrow.rotation.order = 'YXZ';
+        this.guideArrow.rotation.set(pitch, this._guideYaw || 0, 0);
+    },
+
     createGuideArrow: function() {
         const canvas = document.createElement('canvas');
         canvas.width = 128; canvas.height = 128;
@@ -696,8 +716,7 @@ window.MinigamePlugins['crown_chase'] = {
                 }
 
                 if (targetPos) {
-                    this.guideArrow.position.set(player.position.x, player.position.y + 0.2, player.position.z);
-                    this.guideArrow.lookAt(targetPos.x, this.guideArrow.position.y, targetPos.z);
+                    this.updateGuideArrow(targetPos);
                 } else {
                     this.guideArrow.visible = false;
                 }
