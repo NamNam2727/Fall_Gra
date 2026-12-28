@@ -99,7 +99,7 @@ window.RoomCode = (function () {
 // 確認は失敗時にだけ行い、結果は60秒キャッシュする。
 // =========================================
 window.LinkQuota = (function () {
-    const MESSAGE = "本日の外部参加の枠を使い切りました。朝9時まで、GRAVITY外からの参加はできません。ごめんね。GRAVITY内同士のマルチプレイは今まで通り遊べます。";
+    const MESSAGE = "サーバーの通信上限を使い切っちゃったため、本日の外部参加はできません。朝9時まで、GRAVITY外からの参加はできません。ごめんね。GRAVITY内同士のマルチプレイは今まで通り遊べます。";
     let cached = null; // {at, quota}
     let inflight = null;
     function base() {
