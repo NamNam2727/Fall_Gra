@@ -1224,6 +1224,7 @@
             return;
         }
         Creative.ws = socket;
+        Creative.welcomed = false;
         let heartbeat = null;
         socket.addEventListener('open', () => {
             heartbeat = setInterval(() => {
@@ -1245,6 +1246,15 @@
         socket.addEventListener('close', () => {
             if (heartbeat) clearInterval(heartbeat);
             if (Creative.ws === socket) Creative.ws = null;
+            // 入室前に切れた場合、無料枠超過ならその旨を表示する
+            // (共同編集は元々自動再接続しないので、表示だけ出す)。
+            if (!Creative.welcomed && window.LinkQuota) {
+                window.LinkQuota.check().then((quota) => {
+                    if (quota) {
+                        log('<span style="color:#ffcc88;">' + window.LinkQuota.MESSAGE + '</span>');
+                    }
+                }).catch(() => {});
+            }
         });
         socket.addEventListener('error', () => { try { socket.close(); } catch (e) { /* 無視 */ } });
         window.addEventListener('pagehide', () => {
@@ -1253,6 +1263,7 @@
     }
     function handleCreativeLinkMessage(msg) {
         if (msg.kind === 'welcome') {
+            Creative.welcomed = true;
             (msg.roster || []).forEach((user) => addCreativeRemotePlayer(user));
             if (typeof msg.externalCount === 'number') {
                 setCreativeExternalCount(msg.externalCount);

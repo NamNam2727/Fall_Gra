@@ -56,6 +56,8 @@
     let closeCount = 0;
     let lastCloseCode = null;
     let stopped = false;
+    let quotaStopped = false; // 無料枠超過を検知したら再接続せず表示して止める
+    let quotaAnnounced = false;
     let welcomed = false; // welcome受信済み=Worker側にセッションが登録されている
     const welcomeWaiters = [];
     // 接続が切れている間に送ろうとした分を捨てず、再接続後に流す。
@@ -226,8 +228,27 @@
         return LINK_WS + '?' + params.toString();
     }
 
+    // 無料枠超過ならメッセージを出して再接続を止める(9時過ぎの自動
+    // 再接続はしない)。枠超えでなければ通常の再接続を続ける。
+    function checkQuotaAndStop() {
+        if (quotaStopped || !window.LinkQuota) return;
+        window.LinkQuota.check().then((quota) => {
+            if (!quota || quotaStopped) return;
+            quotaStopped = true;
+            stopped = true;
+            if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+            if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+            if (ws) { const old = ws; ws = null; try { old.close(); } catch (e) {} }
+            pendingSends.length = 0;
+            if (!quotaAnnounced) {
+                quotaAnnounced = true;
+                log('<span style="color:#ffcc88;">' + window.LinkQuota.MESSAGE + '</span>');
+            }
+        }).catch(() => {});
+    }
+
     function connect() {
-        if (stopped) return;
+        if (stopped || quotaStopped) return;
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
         let socket;
         try {
@@ -298,6 +319,9 @@
             // 別タブ・前回検証の残りクライアントと取り合いになって
             // チャットや位置が届いたり届かなかったりする。
             if (lastCloseCode === 4000) { stopped = true; return; }
+            // 無料枠超過なら表示して止める。確認結果が出るまでの間は
+            // 通常の再接続予約も並行してよい(枠超えなら取り消す)。
+            checkQuotaAndStop();
             scheduleReconnect();
         });
         socket.addEventListener('error', () => {
@@ -306,7 +330,7 @@
     }
 
     function scheduleReconnect() {
-        if (stopped || reconnectTimer) return;
+        if (stopped || quotaStopped || reconnectTimer) return;
         // 外部参加者は入室コードが有効な間だけ再接続を試みる。
         // GRAVITY側は部屋にいる間、間隔を空けて試み続ける(失敗しても本編は続く)。
         reconnectCount++;
@@ -602,6 +626,7 @@
     // ここで再接続してwelcomeまで待つ。force=trueで既存接続も張り替える
     // (接続は生きているのにサーバー側セッションが無い、という食い違い用)。
     function ensureConnected(timeoutMs, force) {
+        if (quotaStopped) return Promise.resolve(false);
         const s = state();
         if (!s.currentRoomId) return Promise.resolve(false);
         if (!force && ws && ws.readyState === WebSocket.OPEN && welcomed) {
@@ -651,14 +676,14 @@
                 if (document.visibilityState !== 'visible') return;
                 // 写真選択等でpagehideが発火してstoppedになっていても、
                 // 画面に戻って部屋にいるなら再接続する。
-                if (stopped && state().currentRoomId) {
+                if (stopped && !quotaStopped && state().currentRoomId) {
                     stopped = false;
                     reconnectCount = 0;
                 }
                 if (!stopped && !ws && !reconnectTimer) connect();
             });
             window.addEventListener('pageshow', () => {
-                if (stopped && state().currentRoomId) {
+                if (stopped && !quotaStopped && state().currentRoomId) {
                     stopped = false;
                     reconnectCount = 0;
                 }
@@ -692,6 +717,7 @@
                 closeCount: closeCount,
                 lastCloseCode: lastCloseCode,
                 stopped: stopped,
+                quotaStopped: quotaStopped,
                 pendingSends: pendingSends.length,
                 externalCount: externalCount,
                 relayEnabled: relayEnabled(),

@@ -84,6 +84,82 @@ window.RoomCode = (function () {
 })();
 
 // =========================================
+// Cloudflare無料枠超過の検知
+// 枠を超えると外部参加用Worker(fall-gras-link)が朝9時(日本時間、
+// UTC 0時のリセット)まで応答しなくなる。WebSocketのハンドシェイク
+// 失敗ではHTTPステータスも本文も読めないため、失敗時に軽い確認を
+// 行って「枠超え」と「通常の接続不良」を切り分ける。
+//  - /health が読めて429+1027相当の本文 -> Workersリクエスト枠超え
+//  - /health は正常だが部屋(Durable Object)確認が quota_exceeded
+//    -> Durable Objects枠超え(Worker側が例外を捕まえてJSONで返す)
+//  - /health がCORSで読めないのにno-corsでは届き、無関係な
+//    CORS対応サイト(api.github.com)には読める形で届く
+//    -> Cloudflare生成のエラーページ(1027等、Worker未実行)と判断。
+//       自分の通信不良なら対照サイトにも届かないので誤検知しない。
+// 確認は失敗時にだけ行い、結果は60秒キャッシュする。
+// =========================================
+window.LinkQuota = (function () {
+    const MESSAGE = "本日の外部参加の枠を使い切りました。朝9時まで、GRAVITY外からの参加はできません。ごめんね。GRAVITY内同士のマルチプレイは今まで通り遊べます。";
+    let cached = null; // {at, quota}
+    let inflight = null;
+    function base() {
+        return window.__fallGraLinkBase || 'https://fall-gras-link.namnam2727.workers.dev';
+    }
+    function timedFetch(url, options) {
+        const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+        const opts = Object.assign({ cache: 'no-store' }, options || {});
+        if (controller) opts.signal = controller.signal;
+        return fetch(url, opts).finally(() => { if (timer) clearTimeout(timer); });
+    }
+    function looksLikeQuotaPage(status, text) {
+        return status === 429 && /1027|rate limited|plan limits/i.test(text || '');
+    }
+    async function probe() {
+        let healthRes = null;
+        let healthText = '';
+        try {
+            healthRes = await timedFetch(base() + '/health');
+            healthText = await healthRes.text().catch(() => '');
+        } catch (e) { /* CORS不可・通信不良のどちらか。下で切り分ける */ }
+        if (healthRes) {
+            if (looksLikeQuotaPage(healthRes.status, healthText)) return true;
+            if (!healthRes.ok) return false;
+            // Worker自体は生きている。部屋(Durable Object)側の枠だけ
+            // 超えている場合があるので、部屋確認も見る。
+            try {
+                const res = await timedFetch(base() + '/room/check?room=__quota_probe__');
+                const data = await res.json().catch(() => null);
+                return !!(data && data.error === 'quota_exceeded');
+            } catch (e) {
+                return false;
+            }
+        }
+        // /health が読めない場合: サーバーへ届いているか(no-cors)と、
+        // 自分の通信が生きているか(対照サイト)で切り分ける。
+        const reachable = await timedFetch(base() + '/health', { mode: 'no-cors' })
+            .then(() => true).catch(() => false);
+        if (!reachable) return false;
+        const controlOk = await timedFetch('https://api.github.com/zen')
+            .then((res) => res.ok).catch(() => false);
+        return controlOk;
+    }
+    function check() {
+        const now = Date.now();
+        if (cached && now - cached.at < 60000) return Promise.resolve(cached.quota);
+        if (!inflight) {
+            inflight = probe().catch(() => false).then((quota) => {
+                cached = { at: Date.now(), quota: !!quota };
+                inflight = null;
+                return cached.quota;
+            });
+        }
+        return inflight;
+    }
+    return { MESSAGE, check, looksLikeQuotaPage };
+})();
+
+// =========================================
 // 4桁入室コードの照会(Cloudflareの台帳が「4桁 -> ルームID」を覚えている)
 // コード発行はGRAVITY内で部屋に入った時にだけ行われ、ブラウザ側は照会のみ。
 // Cloudflareが落ちている時は4桁だけ引けなくなり、英字コード・ルームID
@@ -96,12 +172,18 @@ window.resolveShortCode = async function (code) {
     try {
         const res = await fetch(base + '/code/resolve?code=' + encodeURIComponent(code),
             controller ? { signal: controller.signal } : undefined);
-        const data = await res.json().catch(() => null);
+        const text = await res.text().catch(() => '');
+        let data = null;
+        try { data = JSON.parse(text); } catch (e) { /* JSONでない応答 */ }
         if (res.ok && data && data.ok && data.roomId) return { roomId: String(data.roomId) };
+        if (data && data.error === 'quota_exceeded') return { error: 'quota' };
+        if (window.LinkQuota.looksLikeQuotaPage(res.status, text)) return { error: 'quota' };
         if (res.status === 429) return { error: 'too_many' };
         if (res.status === 404) return { error: 'not_found' };
+        if (await window.LinkQuota.check()) return { error: 'quota' };
         return { error: 'unavailable' };
     } catch (e) {
+        if (await window.LinkQuota.check()) return { error: 'quota' };
         return { error: 'unavailable' };
     } finally {
         if (timer) clearTimeout(timer);
@@ -116,18 +198,27 @@ window.checkExternalRoom = async function (roomId) {
     try {
         const res = await fetch(base + '/room/check?room=' + encodeURIComponent(roomId),
             controller ? { signal: controller.signal } : undefined);
-        const data = await res.json().catch(() => null);
+        const text = await res.text().catch(() => '');
+        let data = null;
+        try { data = JSON.parse(text); } catch (e) { /* JSONでない応答 */ }
         if (res.ok && data && data.ok) {
             return data.gravityCount > 0 ? { ok: true } : { ok: false, error: 'room_closed' };
         }
+        if ((data && data.error === 'quota_exceeded') ||
+            window.LinkQuota.looksLikeQuotaPage(res.status, text)) {
+            return { ok: false, error: 'quota' };
+        }
+        if (await window.LinkQuota.check()) return { ok: false, error: 'quota' };
         return { ok: false, error: 'unavailable' };
     } catch (e) {
+        if (await window.LinkQuota.check()) return { ok: false, error: 'quota' };
         return { ok: false, error: 'unavailable' };
     } finally {
         if (timer) clearTimeout(timer);
     }
 };
 window.shortCodeErrorMessage = function (error) {
+    if (error === 'quota') return window.LinkQuota.MESSAGE;
     if (error === 'too_many') return "コード照会が多すぎます。少し待ってから試してください。";
     if (error === 'not_found') return "その4桁コードの部屋が見つかりません。コードを確認してください。";
     return "4桁コードを照会できませんでした。英字コードやルームIDを直接入力するか、公開ルーム一覧から参加してください。";
@@ -913,7 +1004,9 @@ async function initGravitySetup() {
         // 外部だけでは入れない。ゲーム画面へ進む前に確認してロビーへ戻す。
         const roomCheck = await window.checkExternalRoom(roomId);
         if (!roomCheck.ok) {
-            failExternalJoin(roomCheck.error === 'unavailable'
+            failExternalJoin(roomCheck.error === 'quota'
+                ? window.LinkQuota.MESSAGE
+                : roomCheck.error === 'unavailable'
                 ? "部屋へ接続できませんでした。通信環境を確認して、もう一度試してください。"
                 : "その部屋は閉じているか、GRAVITY側のプレイヤーがいないため入室できません。Android用招待アドレスや入室コードを確認してください。");
             return;
