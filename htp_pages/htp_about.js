@@ -80,7 +80,7 @@ window.HTP_About = {
         container.innerHTML += `
             <div class="htp-about-container">
                 <div class="htp-about-user-info">
-                    <img id="htpAboutAvatar" src="https://cdn.gravity.place/virtual/portrait/online/20250606/07e8cf95-8762-414a-af4c-d2b5bf1be226.png" alt="なむぴょん" class="htp-about-avatar">
+                    <img src="https://cdn.gravity.place/virtual/portrait/online/20250606/07e8cf95-8762-414a-af4c-d2b5bf1be226.png" alt="なむぴょん" class="htp-about-avatar">
                     <span class="htp-about-user-name">なむぴょん</span>
                 </div>
                 
@@ -96,34 +96,6 @@ window.HTP_About = {
                 <div class="htp-about-download" id="openGravityProfileBtn">プロフィールを開く</div>
             </div>
         `;
-
-        // 試験中（テスト版のみ）: Cloudflareを使わず、GRAVITYプロフィールHTMLを
-        // ゲーム内から直接fetchして最新のアイコンURLを抜き出す。
-        // CORS等で失敗した場合は固定URLのまま（フォールバック）。
-        // 成否は console と window.__htpAboutIconFetch で確認できる。
-        (function() {
-            const avatarImg = container.querySelector('#htpAboutAvatar');
-            if (!avatarImg || typeof fetch !== 'function') return;
-            window.__htpAboutIconFetch = { status: 'pending' };
-            fetch('https://www.gravity.place/user/1539168218', { credentials: 'omit' })
-                .then(function(res) {
-                    if (!res.ok) throw new Error('HTTP ' + res.status);
-                    return res.text();
-                })
-                .then(function(html) {
-                    const normalized = html.replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/');
-                    const m = normalized.match(/https:\/\/cdn\.gravity\.place\/virtual\/portrait\/[^"'\\\s<>]+/);
-                    if (!m) throw new Error('portrait URL not found in HTML');
-                    const url = m[0].replace(/&amp;/g, '&');
-                    avatarImg.src = url;
-                    window.__htpAboutIconFetch = { status: 'ok', url: url };
-                    console.log('[HTP_About] author icon fetch ok:', url);
-                })
-                .catch(function(err) {
-                    window.__htpAboutIconFetch = { status: 'failed', error: String(err && err.message || err) };
-                    console.warn('[HTP_About] author icon fetch failed (fallback icon kept):', err);
-                });
-        })();
 
         const profileBtn = container.querySelector('#openGravityProfileBtn');
         if (profileBtn) {
