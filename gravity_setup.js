@@ -583,7 +583,7 @@ async function initGravitySetup() {
                 console.warn("SDK Request Timeout.");
                 fallbackToLocalMode("通信タイムアウトしました。");
                 
-            } else if (result && result.errno === 0) {
+            } else if (result && result.errno === 0 && result.data && result.data.user_id) {
                 State.userInfo = result.data;
                 console.log("SDK User Info:", State.userInfo);
                 
@@ -601,6 +601,12 @@ async function initGravitySetup() {
                 showScreen('room');
                 refreshRoomList();
                 
+            } else if (result && result.errno === 0) {
+                // シェアページ等では成功扱いでも名前user・user_id:0のダミーが返る。
+                // GRAVITY内と誤認すると部屋作成/公開一覧が出て、アプリ外向けの
+                // 4桁コード入力が隠れてしまうため、GRAVITY外として起動する。
+                console.warn("SDK dummy user (user_id:0), treating as outside GRAVITY:", result.data);
+                fallbackToLocalMode("シェアページから開いています。");
             } else {
                 console.warn("SDK API Error:", result);
                 fallbackToLocalMode("初期化エラーが発生しました。");
